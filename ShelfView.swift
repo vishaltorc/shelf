@@ -147,17 +147,65 @@ private class ShelfSurface: NSView {
     }
 }
 
+final class ShelfFilterButton: NSButton {
+    private let icon: NSImageView
+    private let caption: NSTextField
+
+    var isCurrent = false {
+        didSet {
+            let color = isCurrent ? ShelfColor.green : ShelfColor.muted
+            icon.contentTintColor = color
+            caption.textColor = color
+            setAccessibilityValue(isCurrent ? 1 : 0)
+            needsDisplay = true
+        }
+    }
+
+    init(_ filter: ClipFilter) {
+        icon = glyph(filter.symbol, size: 13, color: ShelfColor.muted)
+        caption = label(filter.title, size: 13, weight: .medium, color: ShelfColor.muted)
+        super.init(frame: .zero)
+        isBordered = false
+        setButtonType(.momentaryPushIn)
+        setAccessibilityLabel(filter.title)
+        place(icon, in: self)
+        place(caption, in: self)
+        NSLayoutConstraint.activate([
+            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 15),
+            icon.heightAnchor.constraint(equalToConstant: 15),
+            caption.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
+            caption.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
+            caption.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: ceil(caption.intrinsicContentSize.width) + 42, height: 32)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        if isCurrent || isHighlighted {
+            paint(bounds, fill: isCurrent ? ShelfColor.selected : ShelfColor.token,
+                  stroke: isCurrent ? ShelfColor.selectedLine : nil, radius: 8)
+        }
+        super.draw(dirtyRect)
+    }
+}
+
 final class ShelfButton: NSButton {
     enum Style { case filter, secondary, primary }
 
     private let style: Style
     private let symbol: String
     private var caption: String
-    var isCurrent = false {
-        didSet {
-            if oldValue != isCurrent { refresh() }
-        }
-    }
 
     init(_ title: String, symbol: String, style: Style, description: String? = nil) {
         self.style = style
@@ -190,9 +238,9 @@ final class ShelfButton: NSButton {
 
     private func refresh() {
         let color = style == .primary ? ShelfColor.actionInk :
-            style == .filter && !isCurrent ? ShelfColor.muted : ShelfColor.green
+            style == .filter ? ShelfColor.muted : ShelfColor.green
         attributedTitle = NSAttributedString(string: caption, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: style == .filter && !isCurrent ? .medium : .semibold),
+            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
             .foregroundColor: color
         ])
         image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
@@ -208,8 +256,8 @@ final class ShelfButton: NSButton {
         let border: NSColor?
         switch style {
         case .filter:
-            fill = isCurrent ? ShelfColor.selected : isHighlighted ? ShelfColor.token : .clear
-            border = isCurrent ? ShelfColor.selectedLine : nil
+            fill = isHighlighted ? ShelfColor.token : .clear
+            border = nil
         case .secondary:
             fill = ShelfColor.paper
             border = ShelfColor.line
@@ -313,7 +361,7 @@ final class ShelfView: NSView {
     let copy = ShelfButton("Copy", symbol: "square.on.square", style: .primary)
     let pin = ShelfButton("Pin", symbol: "pin", style: .secondary)
     let delete = ShelfButton("", symbol: "trash", style: .secondary, description: "Delete clip")
-    let filters = ClipFilter.allCases.map { ShelfButton($0.title, symbol: $0.symbol, style: .filter) }
+    let filters = ClipFilter.allCases.map(ShelfFilterButton.init)
     private let image = PreviewImageView()
     private let previewText = NSTextView()
     private let previewScroll = NSScrollView()
