@@ -78,6 +78,8 @@ private func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regul
     let field = NSTextField(labelWithString: text)
     field.font = .systemFont(ofSize: size, weight: weight)
     field.textColor = color
+    field.usesSingleLineMode = true
+    field.maximumNumberOfLines = 1
     field.lineBreakMode = .byTruncatingTail
     return field
 }
@@ -297,6 +299,12 @@ final class ShelfClipRow: NSTableCellView {
     }
 }
 
+private final class PreviewImageView: NSImageView {
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: NSView.noIntrinsicMetric)
+    }
+}
+
 final class ShelfView: NSView {
     let search = NSTextField()
     let clearSearch = ShelfButton("", symbol: "xmark.circle.fill", style: .filter, description: "Clear search")
@@ -306,7 +314,7 @@ final class ShelfView: NSView {
     let pin = ShelfButton("Pin", symbol: "pin", style: .secondary)
     let delete = ShelfButton("", symbol: "trash", style: .secondary, description: "Delete clip")
     let filters = ClipFilter.allCases.map { ShelfButton($0.title, symbol: $0.symbol, style: .filter) }
-    private let image = NSImageView()
+    private let image = PreviewImageView()
     private let previewText = NSTextView()
     private let previewScroll = NSScrollView()
     private let noHistory = label("", size: 13, color: ShelfColor.muted)
@@ -471,15 +479,15 @@ final class ShelfView: NSView {
         let content = ShelfSurface(ShelfColor.preview, stroke: ShelfColor.line, radius: 10)
         let buttons = contentStack([pin, delete], spacing: 8)
 
-        image.imageScaling = .scaleProportionallyUpOrDown
+        content.clipsToBounds = true
+        image.imageScaling = .scaleProportionallyDown
         image.setAccessibilityLabel("Image preview")
-        image.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        image.setContentCompressionResistancePriority(.defaultLow, for: .vertical)
         stretch(image, in: content, inset: 13)
 
         previewText.isEditable = false
         previewText.drawsBackground = false
         previewText.isRichText = false
+        previewText.isHorizontallyResizable = false
         previewText.isVerticallyResizable = true
         previewText.autoresizingMask = [.width]
         previewText.textContainerInset = NSSize(width: 8, height: 8)
@@ -487,9 +495,13 @@ final class ShelfView: NSView {
         previewText.setAccessibilityLabel("Text preview")
         previewScroll.documentView = previewText
         previewScroll.drawsBackground = false
+        previewScroll.hasHorizontalScroller = false
         previewScroll.hasVerticalScroller = true
         stretch(previewScroll, in: content, inset: 8)
 
+        for field in [previewTitle, previewDetail] {
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        }
         [header, content, previewTitle, previewDetail, buttons, copy].forEach { place($0, in: pane) }
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: pane.topAnchor, constant: 16),
@@ -501,9 +513,11 @@ final class ShelfView: NSView {
             previewTitle.topAnchor.constraint(equalTo: content.bottomAnchor, constant: 10),
             previewTitle.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             previewTitle.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            previewTitle.heightAnchor.constraint(equalToConstant: 26),
             previewDetail.topAnchor.constraint(equalTo: previewTitle.bottomAnchor, constant: 4),
             previewDetail.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             previewDetail.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            previewDetail.heightAnchor.constraint(equalToConstant: 16),
             buttons.topAnchor.constraint(equalTo: previewDetail.bottomAnchor, constant: 14),
             buttons.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             buttons.bottomAnchor.constraint(equalTo: pane.bottomAnchor, constant: -16),
