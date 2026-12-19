@@ -1,6 +1,6 @@
 # ClipShelf
 
-ClipShelf keeps a searchable, local history of the text and images you copy. Open it with **⇧⌘C** or the **Clips** menu. Select an item and press **Return** to copy it. **⌥Return** pastes it into the previous app when you grant Accessibility permission.
+ClipShelf keeps a searchable, local history of the text and images you copy. Press **⇧⌘C** or use the **Clips** menu to open its search panel above your current app. Select an item and press **Return** to copy it. **⌥Return** pastes it into the previous app when you grant Accessibility permission.
 
 ## Install and update
 

@@ -174,7 +174,15 @@ final class History {
     }
 }
 
-final class ClipShelf: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+final class HistoryPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+
+    override func cancelOperation(_ sender: Any?) {
+        orderOut(sender)
+    }
+}
+
+final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
     private let pasteboard = NSPasteboard.general
     private var changeCount = NSPasteboard.general.changeCount
     private var history: History?
@@ -196,9 +204,9 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     private var activationObserver: NSObjectProtocol?
     private var lastActivation = ProcessInfo.processInfo.systemUptime
     private let appID = Bundle.main.bundleIdentifier
-    private let window = NSWindow(
+    private let window = HistoryPanel(
         contentRect: NSRect(x: 0, y: 0, width: 660, height: 480),
-        styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
+        styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false
     )
     private let search = NSSearchField()
     private let table = NSTableView()
@@ -250,8 +258,13 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
 
     private func buildWindow() {
         window.title = "ClipShelf"
+        window.delegate = self
         window.minSize = NSSize(width: 480, height: 340)
         window.isReleasedWhenClosed = false
+        window.isFloatingPanel = true
+        window.hidesOnDeactivate = false
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .transient]
         window.center()
 
         search.placeholderString = "Search clipboard history"
@@ -498,14 +511,28 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
     }
 
     @objc private func showHistory() {
-        if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != appID {
+        if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousApp = app
         }
-        NSApp.activate(ignoringOtherApps: true)
+        let pointer = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(pointer) }),
+           !window.isVisible || window.screen != screen {
+            let frame = screen.visibleFrame
+            window.setFrameOrigin(NSPoint(
+                x: frame.midX - window.frame.width / 2,
+                y: frame.midY - window.frame.height / 2
+            ))
+        }
+        reload()
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(search)
         if let editor = search.currentEditor() { editor.selectAll(nil) }
-        reload()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        if window.attachedSheet == nil {
+            window.orderOut(nil)
+        }
     }
 
     private func reload() {
@@ -515,7 +542,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         let row = selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? 0
         if !items.isEmpty { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
         updatePreview()
-        let keyboard = hotkey == nil ? "" : "    •    ⇧⌘C opens ClipShelf"
+        let keyboard = hotkey == nil ? "    •    ⇧⌘C unavailable" : "    •    ⇧⌘C opens ClipShelf"
         let capture = paused ? "Capture paused" : skipNext ? "Next copy will be skipped" : "\(items.count) shown"
         status.stringValue = capture + keyboard
     }
@@ -579,7 +606,9 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
             alert.informativeText = "In System Settings → Privacy & Security → Accessibility, enable ClipShelf for direct paste. You can also copy the item and paste it yourself."
             alert.addButton(withTitle: "Copy Item")
             alert.addButton(withTitle: "Cancel")
-            if alert.runModal() == .alertFirstButtonReturn { copySelected() }
+            alert.beginSheetModal(for: window) { [weak self] response in
+                if response == .alertFirstButtonReturn { self?.copySelected() }
+            }
             return
         }
         let target = previousApp
@@ -597,7 +626,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSTableViewDataSource, N
         }
         changeCount = pasteboard.changeCount
         window.orderOut(nil)
-        target?.activate(options: [])
+        if target?.isActive == false { target?.activate(options: []) }
         guard paste, let target else { return }
         let expectedCount = changeCount
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
