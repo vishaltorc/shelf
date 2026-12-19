@@ -237,7 +237,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     private var lastActivation = ProcessInfo.processInfo.systemUptime
     private let appID = Bundle.main.bundleIdentifier
     private let window = HistoryPanel(
-        contentRect: NSRect(x: 0, y: 0, width: 900, height: 604),
+        contentRect: NSRect(x: 0, y: 0, width: 660, height: 480),
         styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel, .fullSizeContentView],
         backing: .buffered, defer: false
     )
@@ -302,7 +302,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.delegate = self
-        window.minSize = NSSize(width: 690, height: 490)
+        window.contentMinSize = NSSize(width: 620, height: 440)
         window.isReleasedWhenClosed = false
         window.isFloatingPanel = true
         window.hidesOnDeactivate = false
@@ -627,7 +627,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { rows[row].item != nil }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        rows[row].item == nil ? 27 : 48
+        rows[row].item == nil ? 24 : 42
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {

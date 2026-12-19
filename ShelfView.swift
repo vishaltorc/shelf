@@ -387,7 +387,7 @@ final class ShelfView: NSView {
         let commands = contentStack([
             keyHint("↑ ↓", "Navigate"), keyHint("↩", "Copy"),
             keyHint("⌥ ↩", "Paste"), keyHint("esc", "Close")
-        ], spacing: 14)
+        ], spacing: 10)
         let open = contentStack([keyCap("⇧ ⌘ C"), shortcut], spacing: 8)
         [commands, open].forEach { place($0, in: footer) }
 
@@ -395,7 +395,7 @@ final class ShelfView: NSView {
             header.topAnchor.constraint(equalTo: topAnchor),
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
             header.trailingAnchor.constraint(equalTo: trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: 51),
+            header.heightAnchor.constraint(equalToConstant: 44),
             brand.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 81),
             brand.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             mark.widthAnchor.constraint(equalToConstant: 26),
@@ -407,10 +407,10 @@ final class ShelfView: NSView {
             headerRule.trailingAnchor.constraint(equalTo: trailingAnchor),
             headerRule.heightAnchor.constraint(equalToConstant: 1),
 
-            searchBox.topAnchor.constraint(equalTo: headerRule.bottomAnchor, constant: 14),
+            searchBox.topAnchor.constraint(equalTo: headerRule.bottomAnchor, constant: 10),
             searchBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 17),
             searchBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -17),
-            searchBox.heightAnchor.constraint(equalToConstant: 43),
+            searchBox.heightAnchor.constraint(equalToConstant: 36),
             searchIcon.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 14),
             searchIcon.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
             searchIcon.widthAnchor.constraint(equalToConstant: 16),
@@ -420,13 +420,13 @@ final class ShelfView: NSView {
             clearSearch.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -4),
             clearSearch.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
             clearSearch.widthAnchor.constraint(equalToConstant: 32),
-            tabs.topAnchor.constraint(equalTo: searchBox.bottomAnchor, constant: 15),
+            tabs.topAnchor.constraint(equalTo: searchBox.bottomAnchor, constant: 10),
             tabs.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor),
             tabs.heightAnchor.constraint(equalToConstant: 32),
             status.leadingAnchor.constraint(greaterThanOrEqualTo: tabs.trailingAnchor, constant: 12),
             status.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor),
             status.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
-            navigationRule.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 16),
+            navigationRule.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 11),
             navigationRule.leadingAnchor.constraint(equalTo: leadingAnchor),
             navigationRule.trailingAnchor.constraint(equalTo: trailingAnchor),
             navigationRule.heightAnchor.constraint(equalToConstant: 1),
@@ -457,7 +457,7 @@ final class ShelfView: NSView {
             footer.leadingAnchor.constraint(equalTo: leadingAnchor),
             footer.trailingAnchor.constraint(equalTo: trailingAnchor),
             footer.bottomAnchor.constraint(equalTo: bottomAnchor),
-            footer.heightAnchor.constraint(equalToConstant: 54),
+            footer.heightAnchor.constraint(equalToConstant: 42),
             commands.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 18),
             commands.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             open.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -16),
