@@ -1,0 +1,671 @@
+import AppKit
+import Carbon
+import ImageIO
+import UniformTypeIdentifiers
+
+struct ReleaseChannel {
+    let repository: String
+    let installedVersion: String
+
+    init?(repository: String?, installedVersion: String?) {
+        guard let repository, let installedVersion,
+              repository.wholeMatch(of: #/[A-Za-z0-9-]+/[A-Za-z0-9_.-]+/#) != nil,
+              Self.components(installedVersion) != nil else { return nil }
+        self.repository = repository
+        self.installedVersion = installedVersion
+    }
+
+    func check() async throws -> String? {
+        let url = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return try availableTag(in: data)
+    }
+
+    func availableTag(in data: Data) throws -> String? {
+        struct Release: Decodable {
+            struct Asset: Decodable { let name: String; let state: String }
+            let tag_name: String
+            let assets: [Asset]
+        }
+        let release = try JSONDecoder().decode(Release.self, from: data)
+        guard release.tag_name.hasPrefix("v"),
+              let latest = Self.components(String(release.tag_name.dropFirst())),
+              let installed = Self.components(installedVersion),
+              release.assets.contains(where: { $0.name == "ClipShelf.zip" && $0.state == "uploaded" }) else {
+            throw URLError(.cannotParseResponse)
+        }
+        return installed.lexicographicallyPrecedes(latest) ? release.tag_name : nil
+    }
+
+    func releasePage(tag: String) -> URL? {
+        URL(string: "https://github.com/\(repository)/releases/tag/\(tag)")
+    }
+
+    private static func components(_ version: String) -> [Int]? {
+        let parts = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        let numbers = parts.compactMap { part in
+            part.wholeMatch(of: #/[0-9]+/#) == nil ? nil : Int(part)
+        }
+        return numbers.count == 3 ? numbers : nil
+    }
+}
+
+enum ClipboardImage {
+    private static let maxOriginalSize = 32 * 1024 * 1024
+
+    static func type(of data: Data) -> NSPasteboard.PasteboardType? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0, let type = CGImageSourceGetType(source) else { return nil }
+        return NSPasteboard.PasteboardType(type as String)
+    }
+
+    static func capture(data: Data) -> Data? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              CGImageSourceGetCount(source) > 0, CGImageSourceGetType(source) != nil else { return nil }
+        return data.count <= maxOriginalSize ? data : reducedPNG(from: source)
+    }
+
+    static func capture(file: URL) -> Data? {
+        guard file.isFileURL,
+              let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true, let size = values.fileSize else { return nil }
+        if size <= maxOriginalSize {
+            guard let data = try? Data(contentsOf: file) else { return nil }
+            return capture(data: data)
+        }
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
+        return reducedPNG(from: source)
+    }
+
+    private static func reducedPNG(from source: CGImageSource) -> Data? {
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 2048
+        ]
+        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let data = NSMutableData()
+        guard let writer = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
+        CGImageDestinationAddImage(writer, image, nil)
+        return CGImageDestinationFinalize(writer) ? data as Data : nil
+    }
+}
+
+struct Clip: Codable, Identifiable {
+    let id: UUID
+    let text: String?
+    let image: Data?
+    let date: Date
+    var pinned: Bool
+
+    var title: String {
+        guard let text else { return "Image" }
+        return text.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Whitespace"
+    }
+}
+
+final class History {
+    private(set) var entries: [Clip] = []
+    private let file: URL
+    private let limit = 100
+    private let unpinnedByteLimit = 64 * 1024 * 1024
+
+    init(file: URL) throws {
+        self.file = file
+        try FileManager.default.createDirectory(
+            at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        if FileManager.default.fileExists(atPath: file.path) {
+            entries = try JSONDecoder().decode([Clip].self, from: Data(contentsOf: file))
+        }
+    }
+
+    func matching(_ query: String) -> [Clip] {
+        let matches = entries.filter { item in
+            query.isEmpty || (item.text ?? item.title).localizedStandardContains(query)
+        }
+        return matches.filter(\.pinned) + matches.filter { !$0.pinned }
+    }
+
+    func capture(text: String?, image: Data?) throws {
+        var updated = entries
+        if let index = updated.firstIndex(where: { $0.text == text && $0.image == image }) {
+            let item = updated.remove(at: index)
+            updated.insert(item, at: 0)
+        } else {
+            updated.insert(Clip(id: UUID(), text: text, image: image, date: Date(), pinned: false), at: 0)
+        }
+        updated = trimmed(updated)
+        if updated.map(\.id) != entries.map(\.id) { try save(updated) }
+    }
+
+    func togglePin(_ id: UUID) throws {
+        var updated = entries
+        guard let index = updated.firstIndex(where: { $0.id == id }) else { return }
+        updated[index].pinned.toggle()
+        try save(trimmed(updated))
+    }
+
+    func delete(_ id: UUID) throws {
+        try save(entries.filter { $0.id != id })
+    }
+
+    func clear() throws { try save([]) }
+
+    private func trimmed(_ items: [Clip]) -> [Clip] {
+        var count = 0
+        var bytes = 0
+        return items.filter { item in
+            if item.pinned { return true }
+            count += 1
+            bytes += (item.image?.count ?? 0) + (item.text?.utf8.count ?? 0)
+            return count <= limit && bytes <= unpinnedByteLimit
+        }
+    }
+
+    private func save(_ updated: [Clip]) throws {
+        try JSONEncoder().encode(updated).write(to: file, options: .atomic)
+        entries = updated
+    }
+}
+
+final class ClipShelf: NSObject, NSApplicationDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    private let pasteboard = NSPasteboard.general
+    private var changeCount = NSPasteboard.general.changeCount
+    private var history: History?
+    private var items: [Clip] = []
+    private var paused = false
+    private var skipNext = false
+    private var isUpdating = false
+    private let releaseChannel = ReleaseChannel(
+        repository: Bundle.main.object(forInfoDictionaryKey: "ClipShelfReleaseRepository") as? String,
+        installedVersion: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
+    )
+    private var previousApp: NSRunningApplication?
+    private var hotkey: EventHotKeyRef?
+    private var eventHandler: EventHandlerRef?
+    private var timer: Timer?
+    private var keyMonitor: Any?
+    private var ignoredApps = Set(UserDefaults.standard.stringArray(forKey: "ignoredApps") ?? [])
+    private var lastExternalApp = NSWorkspace.shared.frontmostApplication
+    private var activationObserver: NSObjectProtocol?
+    private var lastActivation = ProcessInfo.processInfo.systemUptime
+    private let appID = Bundle.main.bundleIdentifier
+    private let window = NSWindow(
+        contentRect: NSRect(x: 0, y: 0, width: 660, height: 480),
+        styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false
+    )
+    private let search = NSSearchField()
+    private let table = NSTableView()
+    private let preview = NSImageView()
+    private let status = NSTextField(labelWithString: "")
+    private let hint = NSTextField(labelWithString: "↩ Copy     ⌥↩ Paste     Esc Close")
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private let ignoredTypes = Set([
+        "org.nspasteboard.TransientType", "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.AutoGeneratedType", "com.agilebits.onepassword",
+        "net.antelle.keeweb"
+    ])
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        do {
+            let support = try FileManager.default.url(
+                for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
+            )
+            history = try History(file: support.appendingPathComponent("ClipShelf/history.json"))
+        } catch {
+            NSApp.presentError(error)
+            NSApp.terminate(nil)
+            return
+        }
+
+        buildWindow()
+        buildMenu()
+        registerShortcut()
+        activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] notification in
+            guard let self,
+                  let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
+                  app.bundleIdentifier != self.appID else { return }
+            self.lastExternalApp = app
+            self.lastActivation = ProcessInfo.processInfo.systemUptime
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, self.window.isKeyWindow, event.modifierFlags.contains(.option),
+                  event.keyCode == 36 || event.keyCode == 76 else { return event }
+            self.useSelected(paste: true)
+            return nil
+        }
+        timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
+            self?.readClipboard()
+        }
+        showHistory()
+    }
+
+    private func buildWindow() {
+        window.title = "ClipShelf"
+        window.minSize = NSSize(width: 480, height: 340)
+        window.isReleasedWhenClosed = false
+        window.center()
+
+        search.placeholderString = "Search clipboard history"
+        search.delegate = self
+        search.sendsSearchStringImmediately = true
+
+        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("clip"))
+        column.title = "Clipboard history"
+        column.resizingMask = .autoresizingMask
+        table.addTableColumn(column)
+        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
+        table.rowHeight = 32
+        table.usesAlternatingRowBackgroundColors = true
+        table.headerView = nil
+        table.dataSource = self
+        table.delegate = self
+        table.target = self
+        table.doubleAction = #selector(copySelected)
+        table.setAccessibilityLabel("Clipboard history")
+
+        let scroll = NSScrollView()
+        scroll.documentView = table
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .bezelBorder
+
+        preview.imageScaling = .scaleProportionallyUpOrDown
+        preview.isHidden = true
+        preview.setAccessibilityLabel("Image preview")
+
+        let buttons = NSStackView(views: [
+            NSButton(title: "Copy", target: self, action: #selector(copySelected)),
+            NSButton(title: "Pin / Unpin", target: self, action: #selector(toggleSelectedPin)),
+            NSButton(title: "Delete", target: self, action: #selector(deleteSelected))
+        ])
+        status.textColor = .secondaryLabelColor
+        hint.textColor = .secondaryLabelColor
+
+        let root = NSView()
+        window.contentView = root
+        let layout = NSStackView(views: [search, scroll, preview, buttons, status, hint])
+        layout.orientation = .vertical
+        layout.alignment = .leading
+        layout.spacing = 10
+        layout.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(layout)
+        NSLayoutConstraint.activate([
+            layout.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            layout.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            layout.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            layout.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
+            search.widthAnchor.constraint(equalTo: layout.widthAnchor),
+            scroll.widthAnchor.constraint(equalTo: layout.widthAnchor),
+            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 75),
+            preview.widthAnchor.constraint(equalTo: layout.widthAnchor),
+            preview.heightAnchor.constraint(equalToConstant: 85)
+        ])
+    }
+
+    private func buildMenu() {
+        statusItem.button?.title = paused ? "Clips ⏸" : "Clips"
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        func add(_ title: String, _ action: Selector) {
+            let item = menu.addItem(withTitle: title, action: action, keyEquivalent: "")
+            item.target = self
+        }
+        add("Show Clipboard History", #selector(showHistory))
+        menu.addItem(.separator())
+        add(paused ? "Resume Capture" : "Pause Capture", #selector(togglePause))
+        add(skipNext ? "Cancel Skip" : "Skip Next Copy", #selector(toggleSkip))
+        add("Manage App Exclusions…", #selector(manageExclusions))
+        add("Clear All History…", #selector(clearHistory))
+        menu.addItem(.separator())
+        let updateTitle = releaseChannel == nil ? "Update ClipShelf…" : "Check for Updates…"
+        let updateItem = menu.addItem(
+            withTitle: isUpdating ? "Checking or building update…" : updateTitle,
+            action: #selector(updateClipShelf), keyEquivalent: ""
+        )
+        updateItem.target = self
+        updateItem.isEnabled = !isUpdating
+        let quit = menu.addItem(withTitle: "Quit ClipShelf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        quit.target = NSApp
+        quit.isEnabled = !isUpdating
+        statusItem.menu = menu
+    }
+
+    @objc private func updateClipShelf() {
+        guard !isUpdating else { return }
+        if let releaseChannel {
+            checkForRelease(on: releaseChannel)
+            return
+        }
+        let script = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Projects/ClipShelf/build.sh")
+        guard FileManager.default.isReadableFile(atPath: script.path) else {
+            showUpdateMessage("ClipShelf source is unavailable", detail: "The build script is missing at \(script.path).")
+            return
+        }
+        let destination = Bundle.main.bundleURL.path
+        let build = Process()
+        let output = Pipe()
+        build.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        build.arguments = [script.path, destination]
+        build.standardOutput = output
+        build.standardError = output
+
+        do {
+            try build.run()
+        } catch {
+            showUpdateMessage("Couldn’t start the update", detail: error.localizedDescription)
+            return
+        }
+        isUpdating = true
+        buildMenu()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let log = output.fileHandleForReading.readDataToEndOfFile()
+            build.waitUntilExit()
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isUpdating = false
+                self.buildMenu()
+                if build.terminationStatus == 0 {
+                    self.reopenAfterUpdate(destination)
+                } else {
+                    let detail = String(decoding: log.suffix(2000), as: UTF8.self)
+                    self.showUpdateMessage("Couldn’t build the update", detail: detail)
+                }
+            }
+        }
+    }
+
+    private func checkForRelease(on channel: ReleaseChannel) {
+        isUpdating = true
+        buildMenu()
+        Task { @MainActor in
+            defer {
+                isUpdating = false
+                buildMenu()
+            }
+            do {
+                guard let tag = try await channel.check(), let page = channel.releasePage(tag: tag) else {
+                    showUpdateMessage("You’re up to date", detail: "ClipShelf \(channel.installedVersion) is installed.")
+                    return
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "ClipShelf \(tag.dropFirst()) is available"
+                alert.informativeText = "Open GitHub to download the new version."
+                alert.addButton(withTitle: "Open Release")
+                alert.addButton(withTitle: "Later")
+                if alert.runModal() == .alertFirstButtonReturn {
+                    if !NSWorkspace.shared.open(page) {
+                        showUpdateMessage("Couldn’t open the browser", detail: page.absoluteString)
+                    }
+                }
+            } catch {
+                showUpdateMessage("Couldn’t check for updates", detail: error.localizedDescription)
+            }
+        }
+    }
+
+    private func reopenAfterUpdate(_ destination: String) {
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        launcher.arguments = ["-c", """
+            for attempt in {1..100}; do
+                if ! kill -0 "$1" 2>/dev/null; then
+                    exec /usr/bin/open "$2"
+                fi
+                /bin/sleep 0.1
+            done
+            """, "reopen-clipshelf", String(ProcessInfo.processInfo.processIdentifier), destination]
+        do {
+            try launcher.run()
+            NSApp.terminate(nil)
+        } catch {
+            showUpdateMessage("Update installed", detail: "Quit ClipShelf and reopen it to use the new build.")
+        }
+    }
+
+    private func showUpdateMessage(_ title: String, detail: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.runModal()
+    }
+
+    private func registerShortcut() {
+        var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        let result = InstallEventHandler(GetApplicationEventTarget(), { _, _, context in
+            guard let context else { return OSStatus(eventNotHandledErr) }
+            let app = Unmanaged<ClipShelf>.fromOpaque(context).takeUnretainedValue()
+            app.showHistory()
+            return noErr
+        }, 1, &event, Unmanaged.passUnretained(self).toOpaque(), &eventHandler)
+        if result == noErr {
+            let identity = EventHotKeyID(signature: 0x43534C46, id: 1)
+            RegisterEventHotKey(UInt32(kVK_ANSI_C), UInt32(cmdKey | shiftKey), identity,
+                                GetApplicationEventTarget(), 0, &hotkey)
+        }
+    }
+
+    private func readClipboard() {
+        let observed = pasteboard.changeCount
+        guard observed != changeCount else { return }
+        changeCount = observed
+        guard !paused else { return }
+        if skipNext {
+            toggleSkip()
+            return
+        }
+        // Polling has no authoritative source-app field. Skip ambiguous app-switch copies.
+        guard ProcessInfo.processInfo.systemUptime - lastActivation > 0.45 || ignoredApps.isEmpty,
+              !ignoredApps.contains(lastExternalApp?.bundleIdentifier ?? "") else { return }
+        let types = pasteboard.types ?? []
+        guard ignoredTypes.isDisjoint(with: types.map(\.rawValue)) else { return }
+
+        let image = readImage(types: types)
+        guard image != nil || !types.contains(.fileURL) else { return }
+        let rawText = image == nil ? pasteboard.string(forType: .string) : nil
+        let text = rawText.flatMap { !$0.isEmpty && $0.utf8.count <= 256_000 ? $0 : nil }
+        guard pasteboard.changeCount == observed, text != nil || image != nil else { return }
+        update { try history?.capture(text: text, image: image) }
+    }
+
+    private func readImage(types: [NSPasteboard.PasteboardType]) -> Data? {
+        let candidates = [.png, .tiff] + types.filter {
+            $0 != .png && $0 != .tiff && UTType($0.rawValue)?.conforms(to: .image) == true
+        }
+        for type in candidates where types.contains(type) {
+            if let data = pasteboard.data(forType: type), let image = ClipboardImage.capture(data: data) {
+                return image
+            }
+        }
+        guard types.contains(.fileURL),
+              let files = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] else {
+            return nil
+        }
+        for file in files {
+            if let image = ClipboardImage.capture(file: file) { return image }
+        }
+        return nil
+    }
+
+    @objc private func showHistory() {
+        if let app = NSWorkspace.shared.frontmostApplication, app.bundleIdentifier != appID {
+            previousApp = app
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        window.makeFirstResponder(search)
+        if let editor = search.currentEditor() { editor.selectAll(nil) }
+        reload()
+    }
+
+    private func reload() {
+        let selectedID = selected?.id
+        items = history?.matching(search.stringValue) ?? []
+        table.reloadData()
+        let row = selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? 0
+        if !items.isEmpty { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+        updatePreview()
+        let keyboard = hotkey == nil ? "" : "    •    ⇧⌘C opens ClipShelf"
+        let capture = paused ? "Capture paused" : skipNext ? "Next copy will be skipped" : "\(items.count) shown"
+        status.stringValue = capture + keyboard
+    }
+
+    private var selected: Clip? {
+        guard items.indices.contains(table.selectedRow) else { return items.first }
+        return items[table.selectedRow]
+    }
+
+    private func updatePreview() {
+        preview.image = selected?.image.flatMap { NSImage(data: $0) }
+        preview.isHidden = preview.image == nil
+    }
+
+    private func update(_ action: () throws -> Void) {
+        do {
+            try action()
+            reload()
+        } catch {
+            status.stringValue = "History could not be saved: \(error.localizedDescription)"
+        }
+    }
+
+    func controlTextDidChange(_ notification: Notification) { reload() }
+
+    func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+        switch commandSelector {
+        case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.moveUp(_:)):
+            guard !items.isEmpty else { return true }
+            let step = commandSelector == #selector(NSResponder.moveDown(_:)) ? 1 : -1
+            let row = max(0, min(items.count - 1, table.selectedRow + step))
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            table.scrollRowToVisible(row)
+        case #selector(NSResponder.insertNewline(_:)): copySelected()
+        case #selector(NSResponder.cancelOperation(_:)): window.orderOut(nil)
+        default: return false
+        }
+        return true
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+
+    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
+        let item = items[row]
+        let prefix = item.pinned ? "Pinned · " : ""
+        let label = NSTextField(labelWithString: prefix + String(item.title.prefix(160)))
+        label.lineBreakMode = .byTruncatingTail
+        label.toolTip = item.text.map { String($0.prefix(350)) } ?? item.title
+        return label
+    }
+
+    func tableViewSelectionDidChange(_ notification: Notification) { updatePreview() }
+
+    @objc private func copySelected() { useSelected(paste: false) }
+
+    private func useSelected(paste: Bool) {
+        guard let item = selected else { return }
+        if paste && !AXIsProcessTrusted() {
+            let alert = NSAlert()
+            alert.messageText = "Allow direct paste"
+            alert.informativeText = "In System Settings → Privacy & Security → Accessibility, enable ClipShelf for direct paste. You can also copy the item and paste it yourself."
+            alert.addButton(withTitle: "Copy Item")
+            alert.addButton(withTitle: "Cancel")
+            if alert.runModal() == .alertFirstButtonReturn { copySelected() }
+            return
+        }
+        let target = previousApp
+        if paste && (target == nil || target?.isTerminated == true) {
+            status.stringValue = "Open the destination app before using direct paste."
+            return
+        }
+        pasteboard.clearContents()
+        if let text = item.text { pasteboard.setString(text, forType: .string) }
+        if let data = item.image, let type = ClipboardImage.type(of: data) {
+            pasteboard.setData(data, forType: type)
+            if type != .png, type != .tiff, let tiff = NSImage(data: data)?.tiffRepresentation {
+                pasteboard.setData(tiff, forType: .tiff)
+            }
+        }
+        changeCount = pasteboard.changeCount
+        window.orderOut(nil)
+        target?.activate(options: [])
+        guard paste, let target else { return }
+        let expectedCount = changeCount
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [weak self] in
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == target.processIdentifier,
+                  self?.pasteboard.changeCount == expectedCount else { return }
+            for isDown in [true, false] {
+                let event = CGEvent(keyboardEventSource: nil, virtualKey: 9, keyDown: isDown)
+                event?.flags = .maskCommand
+                event?.post(tap: .cghidEventTap)
+            }
+        }
+    }
+
+    @objc private func toggleSelectedPin() {
+        guard let id = selected?.id else { return }
+        update { try history?.togglePin(id) }
+    }
+
+    @objc private func deleteSelected() {
+        guard let id = selected?.id else { return }
+        update { try history?.delete(id) }
+    }
+
+    @objc private func togglePause() {
+        paused.toggle()
+        buildMenu()
+        reload()
+    }
+
+    @objc private func toggleSkip() {
+        skipNext.toggle()
+        buildMenu()
+        reload()
+    }
+
+    @objc private func manageExclusions() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "App exclusions"
+        alert.informativeText = "Enter bundle IDs separated by commas. App detection uses the foreground app. Pause capture before copying secrets."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
+        field.stringValue = ignoredApps.sorted().joined(separator: ", ")
+        field.placeholderString = lastExternalApp?.bundleIdentifier ?? "com.example.app"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        ignoredApps = Set(field.stringValue.split(separator: ",").map {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines)
+        }.filter { !$0.isEmpty })
+        UserDefaults.standard.set(ignoredApps.sorted(), forKey: "ignoredApps")
+    }
+
+    @objc private func clearHistory() {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Clear clipboard history?"
+        alert.informativeText = "This removes every saved item, including pins."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Clear History")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        update { try history?.clear() }
+    }
+}
+
+let app = NSApplication.shared
+let delegate = ClipShelf()
+app.setActivationPolicy(.accessory)
+app.delegate = delegate
+app.run()

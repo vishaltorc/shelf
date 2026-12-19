@@ -1,0 +1,73 @@
+name: Publish macOS release
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and package
+        env:
+          CLIPSHELF_RELEASE_REPOSITORY: ${{ github.repository }}
+          CLIPSHELF_UNIVERSAL: '1'
+          CERTIFICATE_BASE64: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          CLIPSHELF_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
+          NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_APP_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(plutil -extract CFBundleShortVersionString raw Info.plist)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo 'The tag must match CFBundleShortVersionString as vMAJOR.MINOR.PATCH.' >&2
+            exit 1
+          fi
+          release_dir="$(mktemp -d)"
+          keychain="$release_dir/signing.keychain-db"
+          trap 'if [[ -f "$keychain" ]]; then security delete-keychain "$keychain"; fi; rm -rf -- "$release_dir"' EXIT
+          if [[ -n "$CERTIFICATE_BASE64$CERTIFICATE_PASSWORD$CLIPSHELF_SIGNING_IDENTITY$NOTARY_APPLE_ID$NOTARY_TEAM_ID$NOTARY_PASSWORD" ]]; then
+            : "${CERTIFICATE_BASE64:?}" "${CERTIFICATE_PASSWORD:?}" "${CLIPSHELF_SIGNING_IDENTITY:?}" "${NOTARY_APPLE_ID:?}" "${NOTARY_TEAM_ID:?}" "${NOTARY_PASSWORD:?}"
+            printf '%s' "$CERTIFICATE_BASE64" | base64 -D > "$release_dir/certificate.p12"
+            keychain_password="$(openssl rand -hex 24)"
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -lut 21600 "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            security import "$release_dir/certificate.p12" -P "$CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+            security list-keychains -d user -s "$keychain"
+          fi
+          bundle="$release_dir/ClipShelf.app"
+          ./build.sh "$bundle"
+          lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/ClipShelf"
+          if [[ -n "$CLIPSHELF_SIGNING_IDENTITY" ]]; then
+            ditto -c -k --keepParent "$bundle" "$release_dir/notarize.zip"
+            xcrun notarytool submit "$release_dir/notarize.zip" --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD" --wait
+            xcrun stapler staple "$bundle"
+            xcrun stapler validate "$bundle"
+          fi
+          mkdir -p dist
+          ditto -c -k --keepParent "$bundle" dist/ClipShelf.zip
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLIPSHELF_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+        run: |
+          notes='Universal app for macOS 14 and later.'
+          if [[ -z "$CLIPSHELF_SIGNING_IDENTITY" ]]; then
+            notes+=' This build is ad hoc signed and has no Apple notarization. If Gatekeeper blocks the download, you can build from the source for this release.'
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/ClipShelf.zip --verify-tag --generate-notes --notes "$notes"
