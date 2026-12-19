@@ -147,126 +147,104 @@ private class ShelfSurface: NSView {
     }
 }
 
-final class ShelfFilterButton: NSButton {
-    private let icon: NSImageView
-    private let caption: NSTextField
-
-    var isCurrent = false {
-        didSet {
-            let color = isCurrent ? ShelfColor.green : ShelfColor.muted
-            icon.contentTintColor = color
-            caption.textColor = color
-            setAccessibilityValue(isCurrent ? 1 : 0)
-            needsDisplay = true
-        }
-    }
-
-    init(_ filter: ClipFilter) {
-        icon = glyph(filter.symbol, size: 13, color: ShelfColor.muted)
-        caption = label(filter.title, size: 13, weight: .medium, color: ShelfColor.muted)
-        super.init(frame: .zero)
-        isBordered = false
-        setButtonType(.momentaryPushIn)
-        setAccessibilityLabel(filter.title)
-        place(icon, in: self)
-        place(caption, in: self)
-        NSLayoutConstraint.activate([
-            icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            icon.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 15),
-            icon.heightAnchor.constraint(equalToConstant: 15),
-            caption.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
-            caption.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -10),
-            caption.centerYAnchor.constraint(equalTo: centerYAnchor)
-        ])
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override var intrinsicContentSize: NSSize {
-        NSSize(width: ceil(caption.intrinsicContentSize.width) + 42, height: 32)
-    }
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        super.hitTest(point) == nil ? nil : self
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        if isCurrent || isHighlighted {
-            paint(bounds, fill: isCurrent ? ShelfColor.selected : ShelfColor.token,
-                  stroke: isCurrent ? ShelfColor.selectedLine : nil, radius: 8)
-        }
-        super.draw(dirtyRect)
-    }
-}
-
 final class ShelfButton: NSButton {
     enum Style { case filter, secondary, primary }
 
     private let style: Style
-    private let symbol: String
-    private var caption: String
+    private let icon: NSImageView
+    private let caption: NSTextField
+    private let content: NSStackView
+
+    var isCurrent = false {
+        didSet {
+            guard oldValue != isCurrent else { return }
+            setAccessibilityValue(isCurrent ? 1 : 0)
+            refresh()
+        }
+    }
+
+    override var isEnabled: Bool {
+        didSet {
+            content.alphaValue = isEnabled ? 1 : 0.5
+            needsDisplay = true
+        }
+    }
 
     init(_ title: String, symbol: String, style: Style, description: String? = nil) {
         self.style = style
-        self.symbol = symbol
-        self.caption = title
+        let icon = glyph(symbol, size: 13)
+        let caption = label(title, size: 13, weight: style == .filter ? .medium : .semibold)
+        self.icon = icon
+        self.caption = caption
+        content = contentStack([icon, caption], spacing: 7)
         super.init(frame: .zero)
+        self.title = ""
         isBordered = false
         setButtonType(.momentaryPushIn)
-        imagePosition = title.isEmpty ? .imageOnly : .imageLeft
-        if let description {
-            setAccessibilityLabel(description)
-            toolTip = description
-        }
+        setAccessibilityLabel(description ?? title)
+        toolTip = description
+        icon.setAccessibilityElement(false)
+        caption.setAccessibilityElement(false)
+        caption.isHidden = title.isEmpty
+        place(content, in: self)
+        NSLayoutConstraint.activate([
+            content.centerXAnchor.constraint(equalTo: centerXAnchor),
+            content.centerYAnchor.constraint(equalTo: centerYAnchor),
+            icon.widthAnchor.constraint(equalToConstant: 15),
+            icon.heightAnchor.constraint(equalToConstant: 15)
+        ])
         refresh()
     }
 
     required init?(coder: NSCoder) { nil }
 
     func setCaption(_ value: String) {
-        guard caption != value else { return }
-        caption = value
-        refresh()
+        guard caption.stringValue != value else { return }
+        caption.stringValue = value
+        caption.isHidden = value.isEmpty
+        setAccessibilityLabel(value)
+        invalidateIntrinsicContentSize()
     }
 
+    override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
+
     override var intrinsicContentSize: NSSize {
-        let size = super.intrinsicContentSize
-        return NSSize(width: caption.isEmpty ? 36 : max(36, size.width + 16),
-                      height: style == .filter ? 32 : 36)
+        let width = caption.isHidden ? 36 : ceil(caption.intrinsicContentSize.width) + 42
+        return NSSize(width: width, height: style == .filter ? 32 : 36)
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
     }
 
     private func refresh() {
         let color = style == .primary ? ShelfColor.actionInk :
-            style == .filter ? ShelfColor.muted : ShelfColor.green
-        attributedTitle = NSAttributedString(string: caption, attributes: [
-            .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
-            .foregroundColor: color
-        ])
-        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
-        (cell as? NSButtonCell)?.imageDimsWhenDisabled = true
-        contentTintColor = color
-        invalidateIntrinsicContentSize()
+            style == .filter && !isCurrent ? ShelfColor.muted : ShelfColor.green
+        caption.textColor = color
+        icon.contentTintColor = color
         needsDisplay = true
     }
 
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        let fill: NSColor
-        let border: NSColor?
         switch style {
         case .filter:
-            fill = isHighlighted ? ShelfColor.token : .clear
-            border = nil
+            if isCurrent || isHighlighted {
+                paint(bounds, fill: isCurrent ? ShelfColor.selected : ShelfColor.token,
+                      stroke: isCurrent ? ShelfColor.selectedLine : nil, radius: 8)
+            }
         case .secondary:
-            fill = ShelfColor.paper
-            border = ShelfColor.line
+            paint(bounds, fill: isHighlighted ? ShelfColor.token : ShelfColor.paper,
+                  stroke: ShelfColor.line, radius: 8)
         case .primary:
-            fill = isEnabled ? ShelfColor.action : ShelfColor.line
-            border = nil
+            let fill = !isEnabled ? ShelfColor.line : isHighlighted ? ShelfColor.green : ShelfColor.action
+            paint(bounds, fill: fill, radius: 8)
         }
-        paint(bounds, fill: fill, stroke: border, radius: 8)
-        super.draw(dirtyRect)
     }
 }
 
@@ -361,7 +339,7 @@ final class ShelfView: NSView {
     let copy = ShelfButton("Copy", symbol: "square.on.square", style: .primary)
     let pin = ShelfButton("Pin", symbol: "pin", style: .secondary)
     let delete = ShelfButton("", symbol: "trash", style: .secondary, description: "Delete clip")
-    let filters = ClipFilter.allCases.map(ShelfFilterButton.init)
+    let filters = ClipFilter.allCases.map { ShelfButton($0.title, symbol: $0.symbol, style: .filter) }
     private let image = PreviewImageView()
     private let previewText = NSTextView()
     private let previewScroll = NSScrollView()
@@ -427,6 +405,7 @@ final class ShelfView: NSView {
         table.addTableColumn(column)
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.headerView = nil
+        table.style = .plain
         table.backgroundColor = .clear
         table.autoresizingMask = [.width]
         table.intercellSpacing = .zero
@@ -453,11 +432,11 @@ final class ShelfView: NSView {
             header.trailingAnchor.constraint(equalTo: trailingAnchor),
             header.heightAnchor.constraint(equalToConstant: 44),
             brand.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 81),
-            brand.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            brand.centerYAnchor.constraint(equalTo: header.centerYAnchor, constant: -5),
             mark.widthAnchor.constraint(equalToConstant: 26),
             mark.heightAnchor.constraint(equalToConstant: 26),
             local.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -17),
-            local.centerYAnchor.constraint(equalTo: header.centerYAnchor),
+            local.centerYAnchor.constraint(equalTo: brand.centerYAnchor),
             headerRule.topAnchor.constraint(equalTo: header.bottomAnchor),
             headerRule.leadingAnchor.constraint(equalTo: leadingAnchor),
             headerRule.trailingAnchor.constraint(equalTo: trailingAnchor),
