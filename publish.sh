@@ -24,7 +24,7 @@ version="$(plutil -extract CFBundleShortVersionString raw Info.plist)"
 tag="v$version"
 
 if ! git rev-parse --verify --quiet HEAD >/dev/null; then
-    git add -- .gitignore .github docs ClipShelf.swift Info.plist build.sh publish.sh README.md
+    git add -- .gitignore .github docs ClipShelf.swift ShelfView.swift Info.plist build.sh publish.sh README.md
     git -c user.name="$owner" -c user.email="$account_id+$owner@users.noreply.github.com" \
         commit -m "Prepare ClipShelf for GitHub distribution"
 fi

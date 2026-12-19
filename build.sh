@@ -26,11 +26,11 @@ fi
 binary="$bundle/Contents/MacOS/ClipShelf"
 if [[ "${CLIPSHELF_UNIVERSAL:-0}" == 1 ]]; then
     for arch in arm64 x86_64; do
-        /usr/bin/swiftc -O -target "$arch-apple-macos14.0" ClipShelf.swift -o "$build_dir/ClipShelf-$arch"
+        /usr/bin/swiftc -O -target "$arch-apple-macos14.0" ClipShelf.swift ShelfView.swift -o "$build_dir/ClipShelf-$arch"
     done
     /usr/bin/lipo -create "$build_dir/ClipShelf-arm64" "$build_dir/ClipShelf-x86_64" -output "$binary"
 else
-    /usr/bin/swiftc -O -target "$(uname -m)-apple-macos14.0" ClipShelf.swift -o "$binary"
+    /usr/bin/swiftc -O -target "$(uname -m)-apple-macos14.0" ClipShelf.swift ShelfView.swift -o "$binary"
 fi
 if [[ -n "${CLIPSHELF_SIGNING_IDENTITY:-}" ]]; then
     codesign --force --options runtime --timestamp --sign "$CLIPSHELF_SIGNING_IDENTITY" "$bundle"

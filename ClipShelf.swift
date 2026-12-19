@@ -101,10 +101,26 @@ struct Clip: Codable, Identifiable {
     let image: Data?
     let date: Date
     var pinned: Bool
+    var source: String? = nil
+    var imageName: String? = nil
 
     var title: String {
-        guard let text else { return "Image" }
-        return text.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Whitespace"
+        guard let text else { return imageName ?? "Image" }
+        let line = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Whitespace"
+        return String(line.prefix(160))
+    }
+
+    var kind: ClipKind {
+        if image != nil { return .image }
+        guard let candidate = text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !candidate.contains(where: \.isWhitespace),
+              let url = URL(string: candidate), let scheme = url.scheme?.lowercased(),
+              ["http", "https"].contains(scheme), let host = url.host, !host.isEmpty else { return .text }
+        return .link
+    }
+
+    var subtitle: String {
+        [kind.rawValue, source].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -127,21 +143,26 @@ final class History {
 
     func matching(_ query: String) -> [Clip] {
         let matches = entries.filter { item in
-            query.isEmpty || (item.text ?? item.title).localizedStandardContains(query)
+            query.isEmpty || [item.text ?? item.title, item.source ?? ""].contains {
+                $0.localizedStandardContains(query)
+            }
         }
         return matches.filter(\.pinned) + matches.filter { !$0.pinned }
     }
 
-    func capture(text: String?, image: Data?) throws {
+    func capture(text: String?, image: Data?, source: String? = nil, imageName: String? = nil) throws {
         var updated = entries
         if let index = updated.firstIndex(where: { $0.text == text && $0.image == image }) {
             let item = updated.remove(at: index)
-            updated.insert(item, at: 0)
+            if index == 0 && (source == nil || item.source == source) &&
+                (imageName == nil || item.imageName == imageName) { return }
+            updated.insert(Clip(id: item.id, text: text, image: image, date: Date(), pinned: item.pinned,
+                                source: source ?? item.source, imageName: imageName ?? item.imageName), at: 0)
         } else {
-            updated.insert(Clip(id: UUID(), text: text, image: image, date: Date(), pinned: false), at: 0)
+            updated.insert(Clip(id: UUID(), text: text, image: image, date: Date(), pinned: false,
+                                source: source, imageName: imageName), at: 0)
         }
-        updated = trimmed(updated)
-        if updated.map(\.id) != entries.map(\.id) { try save(updated) }
+        try save(trimmed(updated))
     }
 
     func togglePin(_ id: UUID) throws {
@@ -183,10 +204,21 @@ final class HistoryPanel: NSPanel {
 }
 
 final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+    private enum Row {
+        case heading(String)
+        case clip(Clip)
+
+        var item: Clip? {
+            guard case let .clip(clip) = self else { return nil }
+            return clip
+        }
+    }
+
     private let pasteboard = NSPasteboard.general
     private var changeCount = NSPasteboard.general.changeCount
     private var history: History?
-    private var items: [Clip] = []
+    private var rows: [Row] = []
+    private var filter = ClipFilter.all
     private var paused = false
     private var skipNext = false
     private var isUpdating = false
@@ -205,14 +237,13 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     private var lastActivation = ProcessInfo.processInfo.systemUptime
     private let appID = Bundle.main.bundleIdentifier
     private let window = HistoryPanel(
-        contentRect: NSRect(x: 0, y: 0, width: 660, height: 480),
-        styleMask: [.titled, .closable, .resizable, .nonactivatingPanel], backing: .buffered, defer: false
+        contentRect: NSRect(x: 0, y: 0, width: 900, height: 604),
+        styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel, .fullSizeContentView],
+        backing: .buffered, defer: false
     )
-    private let search = NSSearchField()
-    private let table = NSTableView()
-    private let preview = NSImageView()
-    private let status = NSTextField(labelWithString: "")
-    private let hint = NSTextField(labelWithString: "↩ Copy     ⌥↩ Paste     Esc Close")
+    private let shelf = ShelfView()
+    private var search: NSSearchField { shelf.search }
+    private var table: NSTableView { shelf.table }
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let ignoredTypes = Set([
         "org.nspasteboard.TransientType", "org.nspasteboard.ConcealedType",
@@ -245,9 +276,19 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             self.lastActivation = ProcessInfo.processInfo.systemUptime
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, self.window.isKeyWindow, event.modifierFlags.contains(.option),
-                  event.keyCode == 36 || event.keyCode == 76 else { return event }
-            self.useSelected(paste: true)
+            guard let self, self.window.isKeyWindow, self.window.attachedSheet == nil else { return event }
+            if event.keyCode == 53 {
+                self.window.orderOut(nil)
+                return nil
+            }
+            guard event.keyCode == 36 || event.keyCode == 76 else { return event }
+            if event.modifierFlags.contains(.option) {
+                self.useSelected(paste: true)
+            } else if self.window.firstResponder === self.table {
+                self.copySelected()
+            } else {
+                return event
+            }
             return nil
         }
         timer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: true) { [weak self] _ in
@@ -258,69 +299,33 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
 
     private func buildWindow() {
         window.title = "ClipShelf"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
         window.delegate = self
-        window.minSize = NSSize(width: 480, height: 340)
+        window.minSize = NSSize(width: 690, height: 490)
         window.isReleasedWhenClosed = false
         window.isFloatingPanel = true
         window.hidesOnDeactivate = false
         window.level = .floating
         window.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .transient]
+        window.contentView = shelf
         window.center()
 
-        search.placeholderString = "Search clipboard history"
         search.delegate = self
-        search.sendsSearchStringImmediately = true
-
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("clip"))
-        column.title = "Clipboard history"
-        column.resizingMask = .autoresizingMask
-        table.addTableColumn(column)
-        table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
-        table.rowHeight = 32
-        table.usesAlternatingRowBackgroundColors = true
-        table.headerView = nil
         table.dataSource = self
         table.delegate = self
         table.target = self
-        table.doubleAction = #selector(copySelected)
-        table.setAccessibilityLabel("Clipboard history")
-
-        let scroll = NSScrollView()
-        scroll.documentView = table
-        scroll.hasVerticalScroller = true
-        scroll.borderType = .bezelBorder
-
-        preview.imageScaling = .scaleProportionallyUpOrDown
-        preview.isHidden = true
-        preview.setAccessibilityLabel("Image preview")
-
-        let buttons = NSStackView(views: [
-            NSButton(title: "Copy", target: self, action: #selector(copySelected)),
-            NSButton(title: "Pin / Unpin", target: self, action: #selector(toggleSelectedPin)),
-            NSButton(title: "Delete", target: self, action: #selector(deleteSelected))
-        ])
-        status.textColor = .secondaryLabelColor
-        hint.textColor = .secondaryLabelColor
-
-        let root = NSView()
-        window.contentView = root
-        let layout = NSStackView(views: [search, scroll, preview, buttons, status, hint])
-        layout.orientation = .vertical
-        layout.alignment = .leading
-        layout.spacing = 10
-        layout.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(layout)
-        NSLayoutConstraint.activate([
-            layout.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            layout.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            layout.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            layout.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14),
-            search.widthAnchor.constraint(equalTo: layout.widthAnchor),
-            scroll.widthAnchor.constraint(equalTo: layout.widthAnchor),
-            scroll.heightAnchor.constraint(greaterThanOrEqualToConstant: 75),
-            preview.widthAnchor.constraint(equalTo: layout.widthAnchor),
-            preview.heightAnchor.constraint(equalToConstant: 85)
-        ])
+        table.doubleAction = #selector(copyClickedRow)
+        for button in shelf.filters {
+            button.target = self
+            button.action = #selector(changeFilter(_:))
+        }
+        shelf.copy.target = self
+        shelf.copy.action = #selector(copySelected)
+        shelf.pin.target = self
+        shelf.pin.action = #selector(toggleSelectedPin)
+        shelf.delete.target = self
+        shelf.delete.action = #selector(deleteSelected)
     }
 
     private func buildMenu() {
@@ -485,19 +490,20 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
 
         let image = readImage(types: types)
         guard image != nil || !types.contains(.fileURL) else { return }
-        let rawText = image == nil ? pasteboard.string(forType: .string) : nil
+        let rawText = image == nil ? pasteboard.string(forType: .string) ?? pasteboard.string(forType: .URL) : nil
         let text = rawText.flatMap { !$0.isEmpty && $0.utf8.count <= 256_000 ? $0 : nil }
         guard pasteboard.changeCount == observed, text != nil || image != nil else { return }
-        update { try history?.capture(text: text, image: image) }
+        let source = ProcessInfo.processInfo.systemUptime - lastActivation > 0.45 ? lastExternalApp?.localizedName : nil
+        update { try history?.capture(text: text, image: image?.data, source: source, imageName: image?.name) }
     }
 
-    private func readImage(types: [NSPasteboard.PasteboardType]) -> Data? {
+    private func readImage(types: [NSPasteboard.PasteboardType]) -> (data: Data, name: String?)? {
         let candidates = [.png, .tiff] + types.filter {
             $0 != .png && $0 != .tiff && UTType($0.rawValue)?.conforms(to: .image) == true
         }
         for type in candidates where types.contains(type) {
             if let data = pasteboard.data(forType: type), let image = ClipboardImage.capture(data: data) {
-                return image
+                return (image, nil)
             }
         }
         guard types.contains(.fileURL),
@@ -505,7 +511,9 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             return nil
         }
         for file in files {
-            if let image = ClipboardImage.capture(file: file) { return image }
+            if let image = ClipboardImage.capture(file: file) {
+                return (image, file.deletingPathExtension().lastPathComponent)
+            }
         }
         return nil
     }
@@ -535,34 +543,53 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
     }
 
+    @objc private func changeFilter(_ sender: NSButton) {
+        guard let selectedFilter = ClipFilter(rawValue: sender.tag) else { return }
+        filter = selectedFilter
+        reload()
+        window.makeFirstResponder(search)
+    }
+
     private func reload() {
         let selectedID = selected?.id
-        items = history?.matching(search.stringValue) ?? []
+        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matches = history?.matching(query).filter(filter.includes) ?? []
+        let pinned = matches.filter(\.pinned)
+        let recent = matches.filter { !$0.pinned }
+        rows = []
+        if !pinned.isEmpty { rows += [.heading("Pinned")] + pinned.map(Row.clip) }
+        if !recent.isEmpty { rows += [.heading("Recent")] + recent.map(Row.clip) }
         table.reloadData()
-        let row = selectedID.flatMap { id in items.firstIndex { $0.id == id } } ?? 0
-        if !items.isEmpty { table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false) }
+
+        if let row = selectedID.flatMap({ id in rows.firstIndex { $0.item?.id == id } }) ??
+            rows.firstIndex(where: { $0.item != nil }) {
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            table.scrollRowToVisible(row)
+        } else {
+            table.deselectAll(nil)
+        }
         updatePreview()
-        let keyboard = hotkey == nil ? "    •    ⇧⌘C unavailable" : "    •    ⇧⌘C opens ClipShelf"
-        let capture = paused ? "Capture paused" : skipNext ? "Next copy will be skipped" : "\(items.count) shown"
-        status.stringValue = capture + keyboard
+        let message = paused ? "Capture paused" : skipNext ? "Next copy will be skipped" : nil
+        shelf.showResults(count: matches.count, filter: filter, searching: !query.isEmpty, message: message,
+                          hotkey: hotkey != nil)
     }
 
     private var selected: Clip? {
-        guard items.indices.contains(table.selectedRow) else { return items.first }
-        return items[table.selectedRow]
+        guard rows.indices.contains(table.selectedRow) else { return nil }
+        return rows[table.selectedRow].item
     }
 
     private func updatePreview() {
-        preview.image = selected?.image.flatMap { NSImage(data: $0) }
-        preview.isHidden = preview.image == nil
+        shelf.showPreview(selected)
     }
 
     private func update(_ action: () throws -> Void) {
         do {
             try action()
-            reload()
+            if window.isVisible { reload() }
         } catch {
-            status.stringValue = "History could not be saved: \(error.localizedDescription)"
+            shelf.status.stringValue = "Couldn’t save history"
+            shelf.status.toolTip = error.localizedDescription
         }
     }
 
@@ -571,11 +598,13 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
         switch commandSelector {
         case #selector(NSResponder.moveDown(_:)), #selector(NSResponder.moveUp(_:)):
-            guard !items.isEmpty else { return true }
             let step = commandSelector == #selector(NSResponder.moveDown(_:)) ? 1 : -1
-            let row = max(0, min(items.count - 1, table.selectedRow + step))
-            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-            table.scrollRowToVisible(row)
+            var row = table.selectedRow + step
+            while rows.indices.contains(row) && rows[row].item == nil { row += step }
+            if rows.indices.contains(row) {
+                table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+                table.scrollRowToVisible(row)
+            }
         case #selector(NSResponder.insertNewline(_:)): copySelected()
         case #selector(NSResponder.cancelOperation(_:)): window.orderOut(nil)
         default: return false
@@ -583,18 +612,41 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         return true
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { items.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
+
+    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool { rows[row].item != nil }
+
+    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+        rows[row].item == nil ? 27 : 48
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        ShelfRowBackground()
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        let item = items[row]
-        let prefix = item.pinned ? "Pinned · " : ""
-        let label = NSTextField(labelWithString: prefix + String(item.title.prefix(160)))
-        label.lineBreakMode = .byTruncatingTail
-        label.toolTip = item.text.map { String($0.prefix(350)) } ?? item.title
-        return label
+        switch rows[row] {
+        case .heading(let title):
+            return ShelfClipRow.heading(title)
+        case .clip(let clip):
+            let minutes = max(0, Int(Date().timeIntervalSince(clip.date) / 60))
+            let time: String
+            switch minutes {
+            case 0: time = "Now"
+            case 1..<60: time = "\(minutes)m"
+            case 60..<1440: time = "\(minutes / 60)h"
+            default: time = clip.date.formatted(.dateTime.month(.abbreviated).day())
+            }
+            return ShelfClipRow(clip, time: time)
+        }
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) { updatePreview() }
+
+    @objc private func copyClickedRow() {
+        guard rows.indices.contains(table.clickedRow), rows[table.clickedRow].item != nil else { return }
+        copySelected()
+    }
 
     @objc private func copySelected() { useSelected(paste: false) }
 
@@ -613,7 +665,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
         let target = previousApp
         if paste && (target == nil || target?.isTerminated == true) {
-            status.stringValue = "Open the destination app before using direct paste."
+            shelf.status.stringValue = "No destination app"
             return
         }
         pasteboard.clearContents()
@@ -693,8 +745,13 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     }
 }
 
-let app = NSApplication.shared
-let delegate = ClipShelf()
-app.setActivationPolicy(.accessory)
-app.delegate = delegate
-app.run()
+@main
+struct ClipShelfApp {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = ClipShelf()
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
