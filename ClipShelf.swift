@@ -203,7 +203,7 @@ final class HistoryPanel: NSPanel {
     }
 }
 
-final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
+final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate, NSTextFieldDelegate {
     private enum Row {
         case heading(String)
         case clip(Clip)
@@ -242,7 +242,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         backing: .buffered, defer: false
     )
     private let shelf = ShelfView()
-    private var search: NSSearchField { shelf.search }
+    private var search: NSTextField { shelf.search }
     private var table: NSTableView { shelf.table }
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let ignoredTypes = Set([
@@ -312,6 +312,8 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         window.center()
 
         search.delegate = self
+        shelf.clearSearch.target = self
+        shelf.clearSearch.action = #selector(clearSearch)
         table.dataSource = self
         table.delegate = self
         table.target = self
@@ -550,9 +552,17 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         window.makeFirstResponder(search)
     }
 
+    @objc private func clearSearch() {
+        search.stringValue = ""
+        search.currentEditor()?.string = ""
+        reload()
+        window.makeFirstResponder(search)
+    }
+
     private func reload() {
         let selectedID = selected?.id
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        shelf.clearSearch.isHidden = search.stringValue.isEmpty
         let matches = history?.matching(query).filter(filter.includes) ?? []
         let pinned = matches.filter(\.pinned)
         let recent = matches.filter { !$0.pinned }

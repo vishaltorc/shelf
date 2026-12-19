@@ -298,7 +298,8 @@ final class ShelfClipRow: NSTableCellView {
 }
 
 final class ShelfView: NSView {
-    let search = NSSearchField()
+    let search = NSTextField()
+    let clearSearch = ShelfButton("", symbol: "xmark.circle.fill", style: .filter, description: "Clear search")
     let table = NSTableView()
     let status = label("", size: 12, weight: .medium, color: ShelfColor.muted)
     let copy = ShelfButton("Copy", symbol: "square.on.square", style: .primary)
@@ -333,15 +334,25 @@ final class ShelfView: NSView {
         let local = contentStack([glyph("lock", size: 11), label("On this Mac", size: 12, color: ShelfColor.muted)], spacing: 7)
         let headerRule = ShelfSurface(ShelfColor.line)
         let searchBox = ShelfSurface(ShelfColor.paper, stroke: ShelfColor.selectedLine, radius: 8)
+        let searchIcon = glyph("magnifyingglass", size: 15)
         let navigationRule = ShelfSurface(ShelfColor.line)
 
-        search.placeholderString = "Search clipboard history"
+        let placeholder = "Search clipboard history"
+        search.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
+            .foregroundColor: ShelfColor.muted,
+            .font: NSFont.systemFont(ofSize: 15)
+        ])
+        search.setAccessibilityLabel(placeholder)
         search.font = .systemFont(ofSize: 15)
         search.textColor = ShelfColor.ink
         search.isBezeled = false
+        search.isBordered = false
         search.drawsBackground = false
-        search.sendsSearchStringImmediately = true
-        place(search, in: searchBox)
+        search.focusRingType = .none
+        search.cell?.focusRingType = .none
+        search.usesSingleLineMode = true
+        clearSearch.isHidden = true
+        [searchIcon, search, clearSearch].forEach { place($0, in: searchBox) }
 
         let tabs = contentStack(filters, spacing: 8)
         for (index, button) in filters.enumerated() { button.tag = index }
@@ -400,9 +411,15 @@ final class ShelfView: NSView {
             searchBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 17),
             searchBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -17),
             searchBox.heightAnchor.constraint(equalToConstant: 43),
-            search.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 13),
-            search.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -13),
+            searchIcon.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 14),
+            searchIcon.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
+            searchIcon.widthAnchor.constraint(equalToConstant: 16),
+            search.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 10),
+            search.trailingAnchor.constraint(equalTo: clearSearch.leadingAnchor, constant: -2),
             search.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
+            clearSearch.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -4),
+            clearSearch.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
+            clearSearch.widthAnchor.constraint(equalToConstant: 32),
             tabs.topAnchor.constraint(equalTo: searchBox.bottomAnchor, constant: 15),
             tabs.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor),
             tabs.heightAnchor.constraint(equalToConstant: 32),
