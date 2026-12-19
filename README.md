@@ -22,14 +22,14 @@ Open **ClipShelf.app** from `~/Applications` in Finder. Local builds have a menu
 
 ## Publish on your GitHub account
 
-Run these commands in Terminal from the project folder. The script creates a **public** `clipshelf` repository, pushes `main`, enables GitHub Pages with GitHub Actions, and pushes the version tag that triggers the first release. Pass a different repository name as an argument if needed.
+Run these commands in Terminal from the project folder. The script creates a **public** `clipshelf` repository, pushes `main`, enables GitHub Pages with GitHub Actions, and pushes the version tag. Pass a different repository name as an argument if needed.
 
 ```sh
 gh auth login --hostname github.com --git-protocol https --web --scopes workflow
 ./publish.sh
 ```
 
-Open the repository’s **Actions** tab to see the website and macOS release runs. The script prints the website and release links. GitHub Pages may deploy before the first release finishes building.
+Open the repository’s **Actions** tab to track the release. The workflow publishes the macOS build, then deploys the site with a copy of the release ZIP for the Download button. The script prints the website and release links.
 
 For later versions, update `CFBundleShortVersionString` to a new three-part version and increment `CFBundleVersion` in `Info.plist`. Commit and push to `main`, then push a matching tag, such as `v1.2.1`. The build workflow creates a new release and attaches a universal `ClipShelf.zip`. Website changes on `main` deploy independently.
 

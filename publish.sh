@@ -49,10 +49,13 @@ if ! gh api "repos/$repo/pages" --silent; then
     gh api --method POST "repos/$repo/pages" -f build_type=workflow \
         -f 'source[branch]=main' -f 'source[path]=/docs' --silent
 fi
-gh workflow run pages.yml --repo "$repo" --ref main
 if ! git rev-parse --verify --quiet "refs/tags/$tag" >/dev/null; then
     git tag "$tag"
 fi
 git push origin "refs/tags/$tag"
+published="$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null || true)"
+if [[ "$published" == false ]]; then
+    gh workflow run pages.yml --repo "$repo" --ref main
+fi
 printf '\nRepository  %s\nWebsite     %s\nReleases    %s/releases\n' \
     "$url" "$(gh api "repos/$repo/pages" --jq .html_url)" "$url"

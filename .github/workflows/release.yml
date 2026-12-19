@@ -52,7 +52,11 @@ jobs:
           fi
           bundle="$release_dir/ClipShelf.app"
           ./build.sh "$bundle"
-          lipo -verify_arch arm64 x86_64 "$bundle/Contents/MacOS/ClipShelf"
+          architectures="$(lipo -archs "$bundle/Contents/MacOS/ClipShelf")"
+          if [[ " $architectures " != *" arm64 "* || " $architectures " != *" x86_64 "* ]]; then
+            printf 'Expected arm64 and x86_64, found: %s\n' "$architectures" >&2
+            exit 1
+          fi
           if [[ -n "$CLIPSHELF_SIGNING_IDENTITY" ]]; then
             ditto -c -k --keepParent "$bundle" "$release_dir/notarize.zip"
             xcrun notarytool submit "$release_dir/notarize.zip" --apple-id "$NOTARY_APPLE_ID" --team-id "$NOTARY_TEAM_ID" --password "$NOTARY_PASSWORD" --wait
@@ -71,3 +75,10 @@ jobs:
             notes+=' This build is ad hoc signed and has no Apple notarization. If Gatekeeper blocks the download, you can build from the source for this release.'
           fi
           gh release create "$GITHUB_REF_NAME" dist/ClipShelf.zip --verify-tag --generate-notes --notes "$notes"
+  website:
+    needs: release
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
