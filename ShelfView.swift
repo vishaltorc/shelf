@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 
 enum ClipKind: String {
     case text = "Text"
@@ -48,35 +49,37 @@ enum ClipFilter: Int, CaseIterable {
     }
 }
 
+// Palette, 60/30/10. Base: deep teal-black window with slightly lighter teal-slate surfaces.
+// Accent: mint, the colour of a filled order on a trading terminal. It marks the selected clip,
+// the active tab and Copy, nothing else. Coral is the one warm colour and is kept for Delete.
 enum ShelfColor {
-    static let window = adaptive(0xf7f7f0, 0x252822)
-    static let chrome = adaptive(0xf2f2e9, 0x292d26)
-    static let paper = adaptive(0xfbfaf4, 0x30362d)
-    static let ink = adaptive(0x202a24, 0xe8eee5)
-    static let muted = adaptive(0x59665b, 0xadb9ad)
-    static let green = adaptive(0x214737, 0xabe0bf)
-    static let line = adaptive(0xd9dfd1, 0x454d41)
-    static let selected = adaptive(0xdde9dc, 0x304b3b)
-    static let selectedLine = adaptive(0xb9d0bd, 0x537762)
-    static let preview = adaptive(0xe8ebdf, 0x333e31)
-    static let token = adaptive(0xedf0e6, 0x394436)
-    static let action = adaptive(0x204536, 0xabe0bf)
-    static let actionInk = adaptive(0xffffff, 0x133323)
+    static let window = solid(0x0F1A1E)
+    static let raised = solid(0x17262B)
+    static let hover = solid(0x1E3238)
+    static let well = solid(0x0A1316)
+    static let ink = solid(0xF6FEFD)
+    static let muted = solid(0x949E9C)
+    static let mint = solid(0x50D2C1)
+    static let mintBright = solid(0x97FCE4)
+    static let mintPressed = solid(0x3FB3A4)
+    static let mintInk = solid(0x04251F)
+    static let coral = solid(0xED7088)
+    static let line = NSColor(white: 1, alpha: 0.08)
+    static let grid = NSColor(white: 1, alpha: 0.03)
+    static let selected = mint.withAlphaComponent(0.10)
+    static let selectedLine = mint.withAlphaComponent(0.22)
 
-    private static func adaptive(_ light: UInt32, _ dark: UInt32) -> NSColor {
-        NSColor(name: nil) { appearance in
-            let hex = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua ? dark : light
-            return NSColor(srgbRed: Double((hex >> 16) & 255) / 255,
-                           green: Double((hex >> 8) & 255) / 255,
-                           blue: Double(hex & 255) / 255, alpha: 1)
-        }
+    private static func solid(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
+                blue: Double(hex & 255) / 255, alpha: 1)
     }
 }
 
 private func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular,
-                   color: NSColor = ShelfColor.ink) -> NSTextField {
+                   color: NSColor = ShelfColor.ink, digits: Bool = false) -> NSTextField {
     let field = NSTextField(labelWithString: text)
-    field.font = .systemFont(ofSize: size, weight: weight)
+    field.font = digits ? .monospacedDigitSystemFont(ofSize: size, weight: weight)
+        : .systemFont(ofSize: size, weight: weight)
     field.textColor = color
     field.usesSingleLineMode = true
     field.maximumNumberOfLines = 1
@@ -84,7 +87,7 @@ private func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regul
     return field
 }
 
-private func glyph(_ symbol: String, size: CGFloat = 13, color: NSColor = ShelfColor.green) -> NSImageView {
+private func glyph(_ symbol: String, size: CGFloat = 13, color: NSColor = ShelfColor.muted) -> NSImageView {
     let view = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
     view.symbolConfiguration = .init(pointSize: size, weight: .medium)
     view.contentTintColor = color
@@ -140,20 +143,46 @@ private class ShelfSurface: NSView {
     override func draw(_ dirtyRect: NSRect) {
         if radius == 0 && stroke == nil {
             fill.setFill()
-            bounds.fill()
+            bounds.fill(using: .sourceOver)
         } else {
             paint(bounds, fill: fill, stroke: stroke, radius: radius)
         }
     }
 }
 
+// The preview sits in a recessed well with a faint chart grid behind the content.
+private final class PreviewWell: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
+        ShelfColor.well.setFill()
+        shape.fill()
+        NSGraphicsContext.saveGraphicsState()
+        shape.addClip()
+        ShelfColor.grid.setFill()
+        for x in stride(from: 24.0, to: bounds.width, by: 24) {
+            NSRect(x: x, y: 0, width: 1, height: bounds.height).fill(using: .sourceOver)
+        }
+        for y in stride(from: 24.0, to: bounds.height, by: 24) {
+            NSRect(x: 0, y: y, width: bounds.width, height: 1).fill(using: .sourceOver)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        ShelfColor.line.setStroke()
+        shape.stroke()
+    }
+}
+
 final class ShelfButton: NSButton {
-    enum Style { case filter, secondary, primary }
+    enum Style { case tab, icon, secondary, primary }
 
     private let style: Style
-    private let icon: NSImageView
+    private let tint: NSColor?
+    private let icon: NSImageView?
     private let caption: NSTextField
     private let content: NSStackView
+    private var hoverArea: NSTrackingArea?
+    private var hovering = false {
+        didSet { if oldValue != hovering { refresh() } }
+    }
 
     var isCurrent = false {
         didSet {
@@ -165,34 +194,40 @@ final class ShelfButton: NSButton {
 
     override var isEnabled: Bool {
         didSet {
-            content.alphaValue = isEnabled ? 1 : 0.5
-            needsDisplay = true
+            content.alphaValue = isEnabled || style == .primary ? 1 : 0.45
+            if !isEnabled { hovering = false }
+            refresh()
         }
     }
 
-    init(_ title: String, symbol: String, style: Style, description: String? = nil) {
+    init(_ title: String, symbol: String? = nil, style: Style, tint: NSColor? = nil, description: String? = nil) {
         self.style = style
-        let icon = glyph(symbol, size: 13)
-        let caption = label(title, size: 13, weight: style == .filter ? .medium : .semibold)
+        self.tint = tint
+        let icon = symbol.map { glyph($0, size: 12.5) }
+        let caption = label(title, size: 12.5, weight: style == .primary ? .semibold : .medium)
         self.icon = icon
         self.caption = caption
-        content = contentStack([icon, caption], spacing: 7)
+        content = contentStack([icon, caption].compactMap { $0 }, spacing: 6)
         super.init(frame: .zero)
         self.title = ""
         isBordered = false
         setButtonType(.momentaryPushIn)
         setAccessibilityLabel(description ?? title)
         toolTip = description
-        icon.setAccessibilityElement(false)
+        icon?.setAccessibilityElement(false)
         caption.setAccessibilityElement(false)
         caption.isHidden = title.isEmpty
         place(content, in: self)
         NSLayoutConstraint.activate([
             content.centerXAnchor.constraint(equalTo: centerXAnchor),
-            content.centerYAnchor.constraint(equalTo: centerYAnchor),
-            icon.widthAnchor.constraint(equalToConstant: 15),
-            icon.heightAnchor.constraint(equalToConstant: 15)
+            content.centerYAnchor.constraint(equalTo: centerYAnchor)
         ])
+        if let icon {
+            NSLayoutConstraint.activate([
+                icon.widthAnchor.constraint(equalToConstant: 15),
+                icon.heightAnchor.constraint(equalToConstant: 15)
+            ])
+        }
         refresh()
     }
 
@@ -209,99 +244,183 @@ final class ShelfButton: NSButton {
     override var alignmentRectInsets: NSEdgeInsets { NSEdgeInsets() }
 
     override var intrinsicContentSize: NSSize {
-        let width = caption.isHidden ? 36 : ceil(caption.intrinsicContentSize.width) + 42
-        return NSSize(width: width, height: style == .filter ? 32 : 36)
+        let text = ceil(caption.intrinsicContentSize.width)
+        switch style {
+        case .tab: return NSSize(width: text + 2, height: 32)
+        case .icon: return NSSize(width: 32, height: 32)
+        case .secondary, .primary:
+            return NSSize(width: caption.isHidden ? 34 : text + (icon == nil ? 28 : 46), height: 32)
+        }
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         super.hitTest(point) == nil ? nil : self
     }
 
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverArea { removeTrackingArea(hoverArea) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = isEnabled }
+
+    override func mouseExited(with event: NSEvent) { hovering = false }
+
+    override func viewDidHide() { hovering = false }
+
     private func refresh() {
-        let color = style == .primary ? ShelfColor.actionInk :
-            style == .filter && !isCurrent ? ShelfColor.muted : ShelfColor.green
+        let color: NSColor
+        switch style {
+        case .primary: color = isEnabled ? ShelfColor.mintInk : ShelfColor.muted
+        case .tab: color = isCurrent || hovering ? ShelfColor.ink : ShelfColor.muted
+        case .icon: color = hovering ? ShelfColor.ink : ShelfColor.muted
+        case .secondary: color = tint ?? ShelfColor.ink
+        }
         caption.textColor = color
-        icon.contentTintColor = color
+        icon?.contentTintColor = color
         needsDisplay = true
     }
 
     override var focusRingMaskBounds: NSRect { bounds }
 
     override func drawFocusRingMask() {
-        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
     }
 
     override func draw(_ dirtyRect: NSRect) {
         switch style {
-        case .filter:
-            if isCurrent || isHighlighted {
-                paint(bounds, fill: isCurrent ? ShelfColor.selected : ShelfColor.token,
-                      stroke: isCurrent ? ShelfColor.selectedLine : nil, radius: 8)
-            }
+        case .tab:
+            guard isCurrent else { return }
+            ShelfColor.mint.setFill()
+            NSRect(x: 0, y: isFlipped ? bounds.maxY - 2 : 0, width: bounds.width, height: 2).fill()
+        case .icon:
+            if isHighlighted { paint(bounds.insetBy(dx: 3, dy: 3), fill: ShelfColor.raised, radius: 6) }
         case .secondary:
-            paint(bounds, fill: isHighlighted ? ShelfColor.token : ShelfColor.paper,
-                  stroke: ShelfColor.line, radius: 8)
+            let fill = isHighlighted ? ShelfColor.well : hovering ? ShelfColor.hover : ShelfColor.raised
+            paint(bounds, fill: fill, stroke: ShelfColor.line, radius: 6)
         case .primary:
-            let fill = !isEnabled ? ShelfColor.line : isHighlighted ? ShelfColor.green : ShelfColor.action
-            paint(bounds, fill: fill, radius: 8)
+            if !isEnabled {
+                paint(bounds, fill: ShelfColor.raised, stroke: ShelfColor.line, radius: 6)
+            } else {
+                let fill = isHighlighted ? ShelfColor.mintPressed : hovering ? ShelfColor.mintBright : ShelfColor.mint
+                paint(bounds, fill: fill, radius: 6)
+            }
         }
     }
 }
 
 final class ShelfRowBackground: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
-        let frame = bounds.insetBy(dx: 16, dy: 1)
-        paint(frame, fill: ShelfColor.selected, stroke: ShelfColor.selectedLine, radius: 9)
-        ShelfColor.green.setFill()
-        NSBezierPath(roundedRect: NSRect(x: frame.minX, y: frame.minY + 11, width: 3,
-                                       height: max(0, frame.height - 22)), xRadius: 1.5, yRadius: 1.5).fill()
+        let frame = bounds.insetBy(dx: 10, dy: 1)
+        paint(frame, fill: ShelfColor.selected, stroke: ShelfColor.selectedLine, radius: 6)
+        ShelfColor.mint.setFill()
+        NSBezierPath(roundedRect: NSRect(x: frame.minX, y: frame.minY + 10, width: 2,
+                                       height: max(0, frame.height - 20)), xRadius: 1, yRadius: 1).fill()
+    }
+}
+
+private enum ClipThumbnail {
+    private static let cache = NSCache<NSUUID, NSImage>()
+
+    static func image(for clip: Clip) -> NSImage? {
+        guard let data = clip.image else { return nil }
+        if let hit = cache.object(forKey: clip.id as NSUUID) { return hit }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: 128
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let thumbnail = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let image = NSImage(cgImage: thumbnail, size: NSSize(width: thumbnail.width, height: thumbnail.height))
+        cache.setObject(image, forKey: clip.id as NSUUID)
+        return image
+    }
+}
+
+// Fills the row badge with the image, cropped to the square.
+private final class ThumbnailView: NSView {
+    private let image: NSImage
+
+    init(_ image: NSImage) {
+        self.image = image
+        super.init(frame: .zero)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return }
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+        NSGraphicsContext.saveGraphicsState()
+        shape.addClip()
+        let scale = max(bounds.width / size.width, bounds.height / size.height)
+        let visible = NSSize(width: bounds.width / scale, height: bounds.height / scale)
+        image.draw(in: bounds, from: NSRect(x: (size.width - visible.width) / 2, y: (size.height - visible.height) / 2,
+                                            width: visible.width, height: visible.height),
+                   operation: .sourceOver, fraction: 1)
+        NSGraphicsContext.restoreGraphicsState()
+        ShelfColor.line.setStroke()
+        shape.stroke()
     }
 }
 
 final class ShelfClipRow: NSTableCellView {
     init(_ clip: Clip, time: String) {
         super.init(frame: .zero)
-        let badge = ShelfSurface(ShelfColor.token, radius: 9)
-        let icon = glyph(clip.kind.symbol, size: 14)
-        place(icon, in: badge)
+        let badge: NSView
+        if let thumbnail = ClipThumbnail.image(for: clip) {
+            badge = ThumbnailView(thumbnail)
+        } else {
+            badge = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 6)
+            let icon = glyph(clip.kind.symbol, size: 12.5)
+            place(icon, in: badge)
+            NSLayoutConstraint.activate([
+                icon.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
+                icon.centerYAnchor.constraint(equalTo: badge.centerYAnchor)
+            ])
+        }
         NSLayoutConstraint.activate([
-            badge.widthAnchor.constraint(equalToConstant: 32),
-            badge.heightAnchor.constraint(equalToConstant: 32),
-            icon.centerXAnchor.constraint(equalTo: badge.centerXAnchor),
-            icon.centerYAnchor.constraint(equalTo: badge.centerYAnchor)
+            badge.widthAnchor.constraint(equalToConstant: 30),
+            badge.heightAnchor.constraint(equalToConstant: 30)
         ])
 
-        let name = label(clip.title, size: 14, weight: .medium)
-        let detail = label(clip.subtitle, size: 11.5, color: ShelfColor.muted)
+        let name = label(clip.title, size: 13, weight: .medium)
+        let detail = label(clip.subtitle, size: 11, color: ShelfColor.muted)
         let words = NSStackView(views: [name, detail])
         words.orientation = .vertical
         words.alignment = .leading
-        words.spacing = 2
+        words.spacing = 1
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         detail.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let age = label(time, size: 11.5, color: ShelfColor.muted)
+        let age = label(time, size: 11, color: ShelfColor.muted, digits: true)
         age.alignment = .right
         age.setContentCompressionResistancePriority(.required, for: .horizontal)
         place(badge, in: self)
         place(words, in: self)
         place(age, in: self)
         NSLayoutConstraint.activate([
-            badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 25),
+            badge.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
             badge.centerYAnchor.constraint(equalTo: centerYAnchor),
-            words.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 12),
+            words.leadingAnchor.constraint(equalTo: badge.trailingAnchor, constant: 10),
             words.centerYAnchor.constraint(equalTo: centerYAnchor),
             age.centerYAnchor.constraint(equalTo: centerYAnchor),
-            age.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -32),
+            age.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -22),
             age.widthAnchor.constraint(greaterThanOrEqualToConstant: 34)
         ])
 
         if clip.pinned {
-            let pin = glyph("pin", size: 12)
+            let pin = glyph("pin.fill", size: 10)
             place(pin, in: self)
             NSLayoutConstraint.activate([
                 pin.leadingAnchor.constraint(greaterThanOrEqualTo: words.trailingAnchor, constant: 8),
-                pin.trailingAnchor.constraint(equalTo: age.leadingAnchor, constant: -15),
+                pin.trailingAnchor.constraint(equalTo: age.leadingAnchor, constant: -10),
                 pin.centerYAnchor.constraint(equalTo: centerYAnchor)
             ])
         } else {
@@ -315,11 +434,11 @@ final class ShelfClipRow: NSTableCellView {
 
     static func heading(_ title: String) -> NSView {
         let view = NSView()
-        let heading = label(title, size: 12, weight: .semibold, color: ShelfColor.muted)
+        let heading = label(title, size: 11, weight: .medium, color: ShelfColor.muted)
         place(heading, in: view)
         NSLayoutConstraint.activate([
-            heading.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 25),
-            heading.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+            heading.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 20),
+            heading.centerYAnchor.constraint(equalTo: view.centerYAnchor, constant: 1)
         ])
         return view
     }
@@ -333,20 +452,21 @@ private final class PreviewImageView: NSImageView {
 
 final class ShelfView: NSView {
     let search = NSTextField()
-    let clearSearch = ShelfButton("", symbol: "xmark.circle.fill", style: .filter, description: "Clear search")
+    let clearSearch = ShelfButton("", symbol: "xmark.circle.fill", style: .icon, description: "Clear search")
     let table = NSTableView()
-    let status = label("", size: 12, weight: .medium, color: ShelfColor.muted)
+    let status = label("", size: 11.5, color: ShelfColor.muted, digits: true)
     let copy = ShelfButton("Copy", symbol: "square.on.square", style: .primary)
     let pin = ShelfButton("Pin", symbol: "pin", style: .secondary)
-    let delete = ShelfButton("", symbol: "trash", style: .secondary, description: "Delete clip")
-    let filters = ClipFilter.allCases.map { ShelfButton($0.title, symbol: $0.symbol, style: .filter) }
+    let delete = ShelfButton("", symbol: "trash", style: .secondary, tint: ShelfColor.coral, description: "Delete clip")
+    let filters = ClipFilter.allCases.map { ShelfButton($0.title, style: .tab) }
     private let image = PreviewImageView()
     private let previewText = NSTextView()
     private let previewScroll = NSScrollView()
-    private let noHistory = label("", size: 13, color: ShelfColor.muted)
-    private let previewTitle = label("", size: 21, weight: .semibold)
-    private let previewDetail = label("", size: 12, color: ShelfColor.muted)
-    private let shortcut = label("", size: 12, color: ShelfColor.muted)
+    private let noHistory = label("", size: 12.5, color: ShelfColor.muted)
+    private let noPreview = label("Select a clip to preview it", size: 12.5, color: ShelfColor.muted)
+    private let previewTitle = label("", size: 13.5, weight: .semibold)
+    private let previewDetail = label("", size: 11.5, color: ShelfColor.muted)
+    private let shortcut = label("", size: 11.5, color: ShelfColor.muted)
     private var previewID: UUID?
 
     init() {
@@ -361,23 +481,23 @@ final class ShelfView: NSView {
         let background = ShelfSurface(ShelfColor.window)
         stretch(background, in: self)
 
-        let header = ShelfSurface(ShelfColor.chrome)
-        let mark = ShelfSurface(ShelfColor.token, radius: 7)
-        stretch(glyph("list.clipboard", size: 12), in: mark, inset: 6)
-        let brand = contentStack([mark, label("ClipShelf", size: 16, weight: .bold)], spacing: 8)
-        let local = contentStack([glyph("lock", size: 11), label("On this Mac", size: 12, color: ShelfColor.muted)], spacing: 7)
+        let header = NSView()
+        let mark = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 6)
+        stretch(glyph("list.clipboard", size: 11, color: ShelfColor.mint), in: mark, inset: 5)
+        let brand = contentStack([mark, label("ClipShelf", size: 14, weight: .semibold)], spacing: 8)
+        let local = contentStack([glyph("lock.fill", size: 10), label("On this Mac", size: 11.5, color: ShelfColor.muted)], spacing: 6)
         let headerRule = ShelfSurface(ShelfColor.line)
-        let searchBox = ShelfSurface(ShelfColor.paper, stroke: ShelfColor.selectedLine, radius: 8)
-        let searchIcon = glyph("magnifyingglass", size: 15)
+        let searchBox = ShelfSurface(ShelfColor.well, stroke: ShelfColor.line, radius: 8)
+        let searchIcon = glyph("magnifyingglass", size: 13)
         let navigationRule = ShelfSurface(ShelfColor.line)
 
         let placeholder = "Search clipboard history"
         search.placeholderAttributedString = NSAttributedString(string: placeholder, attributes: [
             .foregroundColor: ShelfColor.muted,
-            .font: NSFont.systemFont(ofSize: 15)
+            .font: NSFont.systemFont(ofSize: 14)
         ])
         search.setAccessibilityLabel(placeholder)
-        search.font = .systemFont(ofSize: 15)
+        search.font = .systemFont(ofSize: 14)
         search.textColor = ShelfColor.ink
         search.isBezeled = false
         search.isBordered = false
@@ -388,13 +508,13 @@ final class ShelfView: NSView {
         clearSearch.isHidden = true
         [searchIcon, search, clearSearch].forEach { place($0, in: searchBox) }
 
-        let tabs = contentStack(filters, spacing: 8)
+        let tabs = contentStack(filters, spacing: 22)
         for (index, button) in filters.enumerated() { button.tag = index }
         let left = NSView()
         let divider = ShelfSurface(ShelfColor.line)
-        let right = ShelfSurface(ShelfColor.chrome)
+        let right = NSView()
         let footerRule = ShelfSurface(ShelfColor.line)
-        let footer = ShelfSurface(ShelfColor.chrome)
+        let footer = NSView()
         [header, headerRule, searchBox, tabs, status, navigationRule, left, divider, right, footerRule, footer]
             .forEach { place($0, in: background) }
         [brand, local].forEach { place($0, in: header) }
@@ -422,46 +542,46 @@ final class ShelfView: NSView {
         let commands = contentStack([
             keyHint("↑ ↓", "Navigate"), keyHint("↩", "Copy"),
             keyHint("⌥ ↩", "Paste"), keyHint("esc", "Close")
-        ], spacing: 10)
-        let open = contentStack([keyCap("⇧ ⌘ C"), shortcut], spacing: 8)
+        ], spacing: 12)
+        let open = contentStack([keyCap("⇧ ⌘ C"), shortcut], spacing: 7)
         [commands, open].forEach { place($0, in: footer) }
 
         NSLayoutConstraint.activate([
             header.topAnchor.constraint(equalTo: topAnchor),
             header.leadingAnchor.constraint(equalTo: leadingAnchor),
             header.trailingAnchor.constraint(equalTo: trailingAnchor),
-            header.heightAnchor.constraint(equalToConstant: 44),
+            header.heightAnchor.constraint(equalToConstant: 40),
             brand.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: 81),
-            brand.centerYAnchor.constraint(equalTo: header.centerYAnchor, constant: -5),
-            mark.widthAnchor.constraint(equalToConstant: 26),
-            mark.heightAnchor.constraint(equalToConstant: 26),
-            local.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -17),
+            brand.centerYAnchor.constraint(equalTo: header.centerYAnchor, constant: -4),
+            mark.widthAnchor.constraint(equalToConstant: 24),
+            mark.heightAnchor.constraint(equalToConstant: 24),
+            local.trailingAnchor.constraint(equalTo: header.trailingAnchor, constant: -16),
             local.centerYAnchor.constraint(equalTo: brand.centerYAnchor),
             headerRule.topAnchor.constraint(equalTo: header.bottomAnchor),
             headerRule.leadingAnchor.constraint(equalTo: leadingAnchor),
             headerRule.trailingAnchor.constraint(equalTo: trailingAnchor),
             headerRule.heightAnchor.constraint(equalToConstant: 1),
 
-            searchBox.topAnchor.constraint(equalTo: headerRule.bottomAnchor, constant: 10),
-            searchBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 17),
-            searchBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -17),
+            searchBox.topAnchor.constraint(equalTo: headerRule.bottomAnchor, constant: 12),
+            searchBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            searchBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             searchBox.heightAnchor.constraint(equalToConstant: 36),
-            searchIcon.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 14),
+            searchIcon.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 12),
             searchIcon.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
             searchIcon.widthAnchor.constraint(equalToConstant: 16),
-            search.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 10),
+            search.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 8),
             search.trailingAnchor.constraint(equalTo: clearSearch.leadingAnchor, constant: -2),
             search.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
-            clearSearch.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -4),
+            clearSearch.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -2),
             clearSearch.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
             clearSearch.widthAnchor.constraint(equalToConstant: 32),
-            tabs.topAnchor.constraint(equalTo: searchBox.bottomAnchor, constant: 10),
-            tabs.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor),
+            tabs.topAnchor.constraint(equalTo: searchBox.bottomAnchor, constant: 6),
+            tabs.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
             tabs.heightAnchor.constraint(equalToConstant: 32),
             status.leadingAnchor.constraint(greaterThanOrEqualTo: tabs.trailingAnchor, constant: 12),
-            status.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor),
+            status.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -4),
             status.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
-            navigationRule.topAnchor.constraint(equalTo: tabs.bottomAnchor, constant: 11),
+            navigationRule.topAnchor.constraint(equalTo: tabs.bottomAnchor),
             navigationRule.leadingAnchor.constraint(equalTo: leadingAnchor),
             navigationRule.trailingAnchor.constraint(equalTo: trailingAnchor),
             navigationRule.heightAnchor.constraint(equalToConstant: 1),
@@ -469,11 +589,11 @@ final class ShelfView: NSView {
             left.topAnchor.constraint(equalTo: navigationRule.bottomAnchor),
             left.leadingAnchor.constraint(equalTo: leadingAnchor),
             left.bottomAnchor.constraint(equalTo: footerRule.topAnchor),
-            left.widthAnchor.constraint(equalTo: widthAnchor, multiplier: 0.56),
-            list.topAnchor.constraint(equalTo: left.topAnchor, constant: 7),
+            left.widthAnchor.constraint(equalTo: widthAnchor, multiplier: 0.5),
+            list.topAnchor.constraint(equalTo: left.topAnchor, constant: 6),
             list.leadingAnchor.constraint(equalTo: left.leadingAnchor),
             list.trailingAnchor.constraint(equalTo: left.trailingAnchor),
-            list.bottomAnchor.constraint(equalTo: left.bottomAnchor, constant: -7),
+            list.bottomAnchor.constraint(equalTo: left.bottomAnchor, constant: -6),
             noHistory.centerXAnchor.constraint(equalTo: left.centerXAnchor),
             noHistory.centerYAnchor.constraint(equalTo: left.centerYAnchor),
             divider.leadingAnchor.constraint(equalTo: left.trailingAnchor),
@@ -492,8 +612,8 @@ final class ShelfView: NSView {
             footer.leadingAnchor.constraint(equalTo: leadingAnchor),
             footer.trailingAnchor.constraint(equalTo: trailingAnchor),
             footer.bottomAnchor.constraint(equalTo: bottomAnchor),
-            footer.heightAnchor.constraint(equalToConstant: 42),
-            commands.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 18),
+            footer.heightAnchor.constraint(equalToConstant: 36),
+            commands.leadingAnchor.constraint(equalTo: footer.leadingAnchor, constant: 16),
             commands.centerYAnchor.constraint(equalTo: footer.centerYAnchor),
             open.trailingAnchor.constraint(equalTo: footer.trailingAnchor, constant: -16),
             open.leadingAnchor.constraint(greaterThanOrEqualTo: commands.trailingAnchor, constant: 12),
@@ -502,14 +622,13 @@ final class ShelfView: NSView {
     }
 
     private func buildPreview(in pane: NSView) {
-        let header = label("Preview", size: 12, weight: .semibold, color: ShelfColor.muted)
-        let content = ShelfSurface(ShelfColor.preview, stroke: ShelfColor.line, radius: 10)
+        let content = PreviewWell()
         let buttons = contentStack([pin, delete], spacing: 8)
 
         content.clipsToBounds = true
         image.imageScaling = .scaleProportionallyDown
         image.setAccessibilityLabel("Image preview")
-        stretch(image, in: content, inset: 13)
+        stretch(image, in: content, inset: 12)
 
         previewText.isEditable = false
         previewText.drawsBackground = false
@@ -524,58 +643,59 @@ final class ShelfView: NSView {
         previewScroll.drawsBackground = false
         previewScroll.hasHorizontalScroller = false
         previewScroll.hasVerticalScroller = true
-        stretch(previewScroll, in: content, inset: 8)
+        stretch(previewScroll, in: content, inset: 4)
+        place(noPreview, in: content)
 
         for field in [previewTitle, previewDetail] {
             field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         }
-        [header, content, previewTitle, previewDetail, buttons, copy].forEach { place($0, in: pane) }
+        [content, previewTitle, previewDetail, buttons, copy].forEach { place($0, in: pane) }
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: pane.topAnchor, constant: 16),
-            header.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            content.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 9),
-            content.leadingAnchor.constraint(equalTo: pane.leadingAnchor, constant: 20),
-            content.trailingAnchor.constraint(equalTo: pane.trailingAnchor, constant: -18),
+            noPreview.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            noPreview.centerYAnchor.constraint(equalTo: content.centerYAnchor),
+            content.topAnchor.constraint(equalTo: pane.topAnchor, constant: 14),
+            content.leadingAnchor.constraint(equalTo: pane.leadingAnchor, constant: 16),
+            content.trailingAnchor.constraint(equalTo: pane.trailingAnchor, constant: -16),
             content.heightAnchor.constraint(greaterThanOrEqualToConstant: 85),
-            previewTitle.topAnchor.constraint(equalTo: content.bottomAnchor, constant: 10),
+            previewTitle.topAnchor.constraint(equalTo: content.bottomAnchor, constant: 12),
             previewTitle.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             previewTitle.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            previewTitle.heightAnchor.constraint(equalToConstant: 26),
-            previewDetail.topAnchor.constraint(equalTo: previewTitle.bottomAnchor, constant: 4),
+            previewTitle.heightAnchor.constraint(equalToConstant: 18),
+            previewDetail.topAnchor.constraint(equalTo: previewTitle.bottomAnchor, constant: 2),
             previewDetail.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             previewDetail.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            previewDetail.heightAnchor.constraint(equalToConstant: 16),
-            buttons.topAnchor.constraint(equalTo: previewDetail.bottomAnchor, constant: 14),
+            previewDetail.heightAnchor.constraint(equalToConstant: 15),
+            buttons.topAnchor.constraint(equalTo: previewDetail.bottomAnchor, constant: 12),
             buttons.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            buttons.bottomAnchor.constraint(equalTo: pane.bottomAnchor, constant: -16),
+            buttons.bottomAnchor.constraint(equalTo: pane.bottomAnchor, constant: -14),
             copy.centerYAnchor.constraint(equalTo: buttons.centerYAnchor),
-            copy.widthAnchor.constraint(greaterThanOrEqualToConstant: 98),
+            copy.widthAnchor.constraint(greaterThanOrEqualToConstant: 104),
             copy.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             copy.leadingAnchor.constraint(greaterThanOrEqualTo: buttons.trailingAnchor, constant: 8)
         ])
     }
 
     private func keyCap(_ text: String) -> NSView {
-        let cap = ShelfSurface(ShelfColor.paper, stroke: ShelfColor.line, radius: 5)
-        let key = label(text, size: 11, weight: .medium, color: ShelfColor.muted)
+        let cap = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 4)
+        let key = label(text, size: 10.5, weight: .medium, color: ShelfColor.muted)
         place(key, in: cap)
         NSLayoutConstraint.activate([
             key.leadingAnchor.constraint(equalTo: cap.leadingAnchor, constant: 5),
             key.trailingAnchor.constraint(equalTo: cap.trailingAnchor, constant: -5),
             key.centerYAnchor.constraint(equalTo: cap.centerYAnchor),
-            cap.heightAnchor.constraint(equalToConstant: 22)
+            cap.heightAnchor.constraint(equalToConstant: 20)
         ])
         return cap
     }
 
     private func keyHint(_ key: String, _ name: String) -> NSView {
-        contentStack([keyCap(key), label(name, size: 12, color: ShelfColor.muted)], spacing: 7)
+        contentStack([keyCap(key), label(name, size: 11.5, color: ShelfColor.muted)], spacing: 6)
     }
 
     func showResults(count: Int, filter: ClipFilter, searching: Bool, message: String?, hotkey: Bool) {
         filters.enumerated().forEach { index, button in button.isCurrent = index == filter.rawValue }
         status.stringValue = message ?? "\(count) \(count == 1 ? "clip" : "clips")"
-        noHistory.stringValue = searching || filter != .all ? "No matching clips" : "Copied text and images will appear here."
+        noHistory.stringValue = searching || filter != .all ? "No matching clips" : "Copied text and images will appear here"
         noHistory.isHidden = count > 0
         shortcut.stringValue = hotkey ? "Open ClipShelf" : "Shortcut unavailable"
     }
@@ -587,6 +707,7 @@ final class ShelfView: NSView {
         } ?? " "
         pin.setCaption(clip?.pinned == true ? "Unpin" : "Pin")
         [pin, delete, copy].forEach { $0.isEnabled = clip != nil }
+        noPreview.isHidden = clip != nil
 
         guard previewID != clip?.id else {
             if clip == nil { image.isHidden = true; previewScroll.isHidden = true }
@@ -598,7 +719,7 @@ final class ShelfView: NSView {
         previewScroll.isHidden = image.image != nil || clip == nil
         previewText.string = clip?.text ?? ""
         previewText.textColor = ShelfColor.ink
-        previewText.font = .systemFont(ofSize: 14)
+        previewText.font = .systemFont(ofSize: 13)
         previewText.scrollToBeginningOfDocument(nil)
     }
 }

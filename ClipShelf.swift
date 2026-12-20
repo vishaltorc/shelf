@@ -71,14 +71,39 @@ enum ClipboardImage {
 
     static func capture(file: URL) -> Data? {
         guard file.isFileURL,
-              let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-              values.isRegularFile == true, let size = values.fileSize else { return nil }
+              let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey, .contentTypeKey]),
+              values.isRegularFile == true, values.contentType?.conforms(to: .image) == true,
+              let size = values.fileSize else { return nil }
         if size <= maxOriginalSize {
             guard let data = try? Data(contentsOf: file) else { return nil }
             return capture(data: data)
         }
         guard let source = CGImageSourceCreateWithURL(file as CFURL, nil) else { return nil }
         return reducedPNG(from: source)
+    }
+
+    static func read(from pasteboard: NSPasteboard) -> (data: Data, name: String?)? {
+        let types = pasteboard.types ?? []
+        // Finder puts the file's icon next to the file URL as TIFF. Read the file, never the icon.
+        if types.contains(.fileURL) {
+            let files = pasteboard.readObjects(forClasses: [NSURL.self],
+                                               options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+            for file in files {
+                if let image = capture(file: file) {
+                    return (image, file.deletingPathExtension().lastPathComponent)
+                }
+            }
+            return nil
+        }
+        let candidates = [.png, .tiff] + types.filter {
+            $0 != .png && $0 != .tiff && UTType($0.rawValue)?.conforms(to: .image) == true
+        }
+        for type in candidates where types.contains(type) {
+            if let data = pasteboard.data(forType: type), let image = capture(data: data) {
+                return (image, nil)
+            }
+        }
+        return nil
     }
 
     private static func reducedPNG(from source: CGImageSource) -> Data? {
@@ -106,7 +131,8 @@ struct Clip: Codable, Identifiable {
 
     var title: String {
         guard let text else { return imageName ?? "Image" }
-        let line = text.split(whereSeparator: \.isNewline).first.map(String.init) ?? "Whitespace"
+        let line = text.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? "Whitespace"
         return String(line.prefix(160))
     }
 
@@ -237,7 +263,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     private var lastActivation = ProcessInfo.processInfo.systemUptime
     private let appID = Bundle.main.bundleIdentifier
     private let window = HistoryPanel(
-        contentRect: NSRect(x: 0, y: 0, width: 660, height: 480),
+        contentRect: NSRect(x: 0, y: 0, width: 720, height: 500),
         styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel, .fullSizeContentView],
         backing: .buffered, defer: false
     )
@@ -302,7 +328,9 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.delegate = self
-        window.contentMinSize = NSSize(width: 620, height: 440)
+        window.contentMinSize = NSSize(width: 640, height: 440)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = ShelfColor.window
         window.isReleasedWhenClosed = false
         window.isFloatingPanel = true
         window.hidesOnDeactivate = false
@@ -364,8 +392,10 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             checkForRelease(on: releaseChannel)
             return
         }
-        let script = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Projects/ClipShelf/build.sh")
+        let source = (Bundle.main.object(forInfoDictionaryKey: "ClipShelfSourceDirectory") as? String)
+            .map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projects/ClipShelf")
+        let script = source.appendingPathComponent("build.sh")
         guard FileManager.default.isReadableFile(atPath: script.path) else {
             showUpdateMessage("ClipShelf source is unavailable", detail: "The build script is missing at \(script.path).")
             return
@@ -490,34 +520,13 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         let types = pasteboard.types ?? []
         guard ignoredTypes.isDisjoint(with: types.map(\.rawValue)) else { return }
 
-        let image = readImage(types: types)
+        let image = ClipboardImage.read(from: pasteboard)
         guard image != nil || !types.contains(.fileURL) else { return }
         let rawText = image == nil ? pasteboard.string(forType: .string) ?? pasteboard.string(forType: .URL) : nil
         let text = rawText.flatMap { !$0.isEmpty && $0.utf8.count <= 256_000 ? $0 : nil }
         guard pasteboard.changeCount == observed, text != nil || image != nil else { return }
         let source = ProcessInfo.processInfo.systemUptime - lastActivation > 0.45 ? lastExternalApp?.localizedName : nil
         update { try history?.capture(text: text, image: image?.data, source: source, imageName: image?.name) }
-    }
-
-    private func readImage(types: [NSPasteboard.PasteboardType]) -> (data: Data, name: String?)? {
-        let candidates = [.png, .tiff] + types.filter {
-            $0 != .png && $0 != .tiff && UTType($0.rawValue)?.conforms(to: .image) == true
-        }
-        for type in candidates where types.contains(type) {
-            if let data = pasteboard.data(forType: type), let image = ClipboardImage.capture(data: data) {
-                return (image, nil)
-            }
-        }
-        guard types.contains(.fileURL),
-              let files = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] else {
-            return nil
-        }
-        for file in files {
-            if let image = ClipboardImage.capture(file: file) {
-                return (image, file.deletingPathExtension().lastPathComponent)
-            }
-        }
-        return nil
     }
 
     @objc private func showHistory() {
@@ -534,9 +543,23 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             ))
         }
         reload()
-        window.makeKeyAndOrderFront(nil)
+        if window.isVisible || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            window.alphaValue = 1
+            window.makeKeyAndOrderFront(nil)
+        } else {
+            window.alphaValue = 0
+            window.makeKeyAndOrderFront(nil)
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0.12
+                context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                window.animator().alphaValue = 1
+            }
+        }
         window.makeFirstResponder(search)
-        if let editor = search.currentEditor() { editor.selectAll(nil) }
+        if let editor = search.currentEditor() as? NSTextView {
+            editor.insertionPointColor = ShelfColor.mint
+            editor.selectAll(nil)
+        }
     }
 
     func windowDidResignKey(_ notification: Notification) {

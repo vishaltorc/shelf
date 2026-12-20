@@ -22,6 +22,8 @@ mkdir -p "$bundle/Contents/MacOS"
 cp Info.plist "$bundle/Contents/"
 if [[ -n "${CLIPSHELF_RELEASE_REPOSITORY:-}" ]]; then
     plutil -insert ClipShelfReleaseRepository -string "$CLIPSHELF_RELEASE_REPOSITORY" "$bundle/Contents/Info.plist"
+else
+    plutil -insert ClipShelfSourceDirectory -string "$PWD" "$bundle/Contents/Info.plist"
 fi
 binary="$bundle/Contents/MacOS/ClipShelf"
 if [[ "${CLIPSHELF_UNIVERSAL:-0}" == 1 ]]; then

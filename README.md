@@ -18,7 +18,7 @@ Run this from a checkout with Apple’s macOS Swift command-line tools installed
 ./build.sh
 ```
 
-Open **ClipShelf.app** from `~/Applications` in Finder. Local builds have a menu item to rebuild from `~/Projects/ClipShelf`. A build made with `CLIPSHELF_RELEASE_REPOSITORY=OWNER/REPO ./build.sh` checks that public repository for releases.
+Open **ClipShelf.app** from `~/Applications` in Finder. Local builds have a menu item to rebuild from the folder they were built from. A build made with `CLIPSHELF_RELEASE_REPOSITORY=OWNER/REPO ./build.sh` checks that public repository for releases.
 
 ## Publish on your GitHub account
 
