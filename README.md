@@ -1,6 +1,6 @@
 # ClipShelf
 
-ClipShelf keeps a searchable, local history of the text, images and video files you copy. A video is kept as a still and a link to the file, not a second copy of the video. Press **⇧⌘C** or use the **Clips** menu to open its search panel above your current app. Select an item and press **Return** to copy it. **⌥Return** pastes it into the previous app when you grant Accessibility permission.
+ClipShelf keeps a searchable, local history of the text, images and video files you copy. A video is kept as a still and a link to the file, not a second copy of the video. The **Screenshots** tab keeps a copy of the last 20 screenshots your Mac saves, apart from the clipboard history, so they stay after you tidy the originals away. macOS asks once for access to the folder your screenshots are saved in. Press **⇧⌘C** or use the **Clips** menu to open its search panel above your current app. Select an item and press **Return** to copy it. **⌥Return** pastes it into the previous app when you grant Accessibility permission.
 
 ## Install and update
 

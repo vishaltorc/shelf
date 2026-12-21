@@ -6,6 +6,7 @@ enum ClipKind: String {
     case image = "Image"
     case link = "Link"
     case video = "Video"
+    case screenshot = "Screenshot"
 
     var symbol: String {
         switch self {
@@ -13,12 +14,13 @@ enum ClipKind: String {
         case .image: return "photo"
         case .link: return "link"
         case .video: return "film"
+        case .screenshot: return "camera.viewfinder"
         }
     }
 }
 
 enum ClipFilter: Int, CaseIterable {
-    case all, pinned, text, images, links
+    case all, pinned, text, images, links, screenshots
 
     var title: String {
         switch self {
@@ -27,6 +29,7 @@ enum ClipFilter: Int, CaseIterable {
         case .text: return "Text"
         case .images: return "Images"
         case .links: return "Links"
+        case .screenshots: return "Screenshots"
         }
     }
 
@@ -37,6 +40,7 @@ enum ClipFilter: Int, CaseIterable {
         case .text: return ClipKind.text.symbol
         case .images: return ClipKind.image.symbol
         case .links: return ClipKind.link.symbol
+        case .screenshots: return ClipKind.screenshot.symbol
         }
     }
 
@@ -47,6 +51,7 @@ enum ClipFilter: Int, CaseIterable {
         case .text: return clip.kind == .text
         case .images: return clip.kind == .image || clip.kind == .video
         case .links: return clip.kind == .link
+        case .screenshots: return clip.kind == .screenshot
         }
     }
 }
@@ -334,8 +339,8 @@ private enum ClipThumbnail {
     private static let cache = NSCache<NSUUID, NSImage>()
 
     static func image(for clip: Clip) -> NSImage? {
-        guard let data = clip.image else { return nil }
         if let hit = cache.object(forKey: clip.id as NSUUID) { return hit }
+        guard let data = clip.picture else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -712,8 +717,11 @@ final class ShelfView: NSView {
 
     func showResults(count: Int, filter: ClipFilter, searching: Bool, message: String?, hotkey: Bool) {
         filters.enumerated().forEach { index, button in button.isCurrent = index == filter.rawValue }
-        status.stringValue = message ?? "\(count) \(count == 1 ? "clip" : "clips")"
-        noHistory.stringValue = searching || filter != .all ? "No matching clips" : "Copied text and images will appear here"
+        let noun = filter == .screenshots ? "screenshot" : "clip"
+        status.stringValue = message ?? "\(count) \(noun)\(count == 1 ? "" : "s")"
+        noHistory.stringValue = searching ? "No matching \(noun)s"
+            : filter == .screenshots ? "Your last 20 screenshots will appear here"
+            : filter == .all ? "Copied text and images will appear here" : "No matching clips"
         noHistory.isHidden = count > 0
         shortcut.stringValue = hotkey ? "Open ClipShelf" : "Shortcut unavailable"
     }
@@ -723,7 +731,7 @@ final class ShelfView: NSView {
         previewDetail.stringValue = clip.map {
             let gone = $0.filePath.map { !FileManager.default.fileExists(atPath: $0) } ?? false
             return "\($0.subtitle) · " + (gone ? "File moved or deleted"
-                                                : "Copied \($0.date.formatted(.relative(presentation: .named)))")
+                                                : "\($0.kind == .screenshot ? "Taken" : "Copied") \($0.date.formatted(.relative(presentation: .named)))")
         } ?? " "
         playMark.isHidden = clip?.kind != .video
         pin.setCaption(clip?.pinned == true ? "Unpin" : "Pin")
@@ -735,7 +743,7 @@ final class ShelfView: NSView {
             return
         }
         previewID = clip?.id
-        image.image = clip?.image.flatMap { NSImage(data: $0) }
+        image.image = clip?.picture.flatMap { NSImage(data: $0) }
         image.isHidden = image.image == nil
         previewScroll.isHidden = image.image != nil || clip == nil
         previewText.string = clip?.text ?? ""

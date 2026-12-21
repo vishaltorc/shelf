@@ -150,6 +150,14 @@ struct Clip: Codable, Identifiable {
     var source: String? = nil
     var imageName: String? = nil
     var filePath: String? = nil
+    var screenshot: Bool? = nil
+
+    // A screenshot's picture stays in its file and is read when it is shown or copied.
+    var picture: Data? {
+        if let image { return image }
+        guard screenshot == true, let filePath else { return nil }
+        return try? Data(contentsOf: URL(fileURLWithPath: filePath))
+    }
 
     // Before 1.4 a Finder file copy saved the file's icon instead of the file: an unnamed
     // 1024-pixel square TIFF. Files copied since then carry their name.
@@ -169,6 +177,7 @@ struct Clip: Codable, Identifiable {
     }
 
     var kind: ClipKind {
+        if screenshot == true { return .screenshot }
         if filePath != nil { return .video }
         if image != nil { return .image }
         guard let candidate = text?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -257,6 +266,136 @@ final class History {
     }
 }
 
+// The screenshots macOS saves to disk. ClipShelf keeps its own copy of the newest 20,
+// so they outlive the originals, and shows them on their own tab.
+final class ScreenshotShelf {
+    private struct Shot: Codable {
+        let id: UUID
+        let name: String
+        let type: String
+        let date: Date
+        var pinned: Bool
+    }
+
+    private struct Index: Codable {
+        var newest: Date?
+        var shots: [Shot] = []
+    }
+
+    private static let mark = "com.apple.metadata:kMDItemIsScreenCapture"
+    private let folder: URL
+    private let limit = 20
+    private var index = Index()
+    private var watcher: DispatchSourceFileSystemObject?
+    private var watched: URL?
+
+    // Where macOS is set to save screenshots. The Desktop unless the user chose somewhere else.
+    static var systemFolder: URL {
+        let path = CFPreferencesCopyAppValue("location" as CFString, "com.apple.screencapture" as CFString) as? String
+        return URL(fileURLWithPath: NSString(string: path ?? "~/Desktop").expandingTildeInPath, isDirectory: true)
+    }
+
+    init(folder: URL) throws {
+        self.folder = folder
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        if let data = try? Data(contentsOf: folder.appendingPathComponent("index.json")) {
+            index = try JSONDecoder().decode(Index.self, from: data)
+        }
+    }
+
+    func matching(_ query: String) -> [Clip] {
+        let matches = index.shots.filter { query.isEmpty || $0.name.localizedStandardContains(query) }
+        return (matches.filter(\.pinned) + matches.filter { !$0.pinned }).map {
+            Clip(id: $0.id, text: nil, image: nil, date: $0.date, pinned: $0.pinned,
+                 imageName: $0.name, filePath: file($0).path, screenshot: true)
+        }
+    }
+
+    // Copies in screenshots taken since the last look. With keeping off they are only marked as seen.
+    func sync(from source: URL = ScreenshotShelf.systemFolder, keeping: Bool = true) throws {
+        let keys: Set<URLResourceKey> = [.creationDateKey, .contentTypeKey, .fileSizeKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: source, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else { return }
+        let seen = index.newest ?? .distantPast
+        let fresh = files.compactMap { file -> (file: URL, date: Date)? in
+            guard let details = try? file.resourceValues(forKeys: keys), let date = details.creationDate, date > seen,
+                  details.contentType?.conforms(to: .image) == true, (details.fileSize ?? .max) <= 32 * 1024 * 1024,
+                  getxattr(file.path, Self.mark, nil, 0, 0, 0) >= 0 else { return nil }
+            return (file, date)
+        }.sorted { $0.date < $1.date }.suffix(limit)
+        guard !fresh.isEmpty else { return }
+
+        var updated = index
+        for (file, date) in fresh {
+            if keeping {
+                let shot = Shot(id: UUID(), name: file.deletingPathExtension().lastPathComponent,
+                                type: file.pathExtension, date: date, pinned: false)
+                try FileManager.default.copyItem(at: file, to: self.file(shot))
+                updated.shots.insert(shot, at: 0)
+            }
+            updated.newest = date
+        }
+        try save(updated)
+    }
+
+    // Tells the caller when the screenshot folder changes. Safe to call again: it follows a new location.
+    func watch(_ changed: @escaping () -> Void) {
+        let source = Self.systemFolder
+        guard source != watched || watcher == nil else { return }
+        watcher?.cancel()
+        watcher = nil
+        watched = source
+        let descriptor = open(source.path, O_EVTONLY)
+        guard descriptor >= 0 else { return }
+        let events = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: .write, queue: .main)
+        // The file lands a moment after the folder changes.
+        events.setEventHandler { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: changed) }
+        events.setCancelHandler { close(descriptor) }
+        events.resume()
+        watcher = events
+    }
+
+    func togglePin(_ id: UUID) throws {
+        var updated = index
+        guard let position = updated.shots.firstIndex(where: { $0.id == id }) else { return }
+        updated.shots[position].pinned.toggle()
+        try save(updated)
+    }
+
+    func delete(_ id: UUID) throws {
+        var updated = index
+        updated.shots.removeAll { $0.id == id }
+        try save(updated)
+    }
+
+    func clear() throws {
+        try save(Index(newest: index.newest))
+    }
+
+    private func file(_ shot: Shot) -> URL {
+        folder.appendingPathComponent(shot.id.uuidString).appendingPathExtension(shot.type)
+    }
+
+    // Keeps pins and the newest 20, then removes the copies that fell off. The originals are never touched.
+    private func save(_ candidate: Index) throws {
+        var updated = candidate
+        var count = 0
+        updated.shots = updated.shots.filter { shot in
+            if shot.pinned { return true }
+            count += 1
+            return count <= limit
+        }
+        try JSONEncoder().encode(updated).write(to: folder.appendingPathComponent("index.json"), options: .atomic)
+        let kept = Set(updated.shots.map(\.id))
+        for shot in index.shots + candidate.shots where !kept.contains(shot.id) {
+            try? FileManager.default.removeItem(at: file(shot))
+        }
+        index = updated
+    }
+}
+
 final class HistoryPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 
@@ -279,6 +418,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     private let pasteboard = NSPasteboard.general
     private var changeCount = NSPasteboard.general.changeCount
     private var history: History?
+    private var shots: ScreenshotShelf?
     private var rows: [Row] = []
     private var filter = ClipFilter.all
     private var paused = false
@@ -319,6 +459,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
                 for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
             )
             history = try History(file: support.appendingPathComponent("ClipShelf/history.json"))
+            shots = try ScreenshotShelf(folder: support.appendingPathComponent("ClipShelf/Screenshots"))
         } catch {
             NSApp.presentError(error)
             NSApp.terminate(nil)
@@ -568,7 +709,13 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
     }
 
+    private func readScreenshots() {
+        shots?.watch { [weak self] in self?.readScreenshots() }
+        update { try shots?.sync(keeping: !paused) }
+    }
+
     @objc private func showHistory() {
+        readScreenshots()
         if let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != ProcessInfo.processInfo.processIdentifier {
             previousApp = app
         }
@@ -625,7 +772,8 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         let selectedID = selected?.id
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         shelf.clearSearch.isHidden = search.stringValue.isEmpty
-        let matches = history?.matching(query).filter(filter.includes) ?? []
+        let matches = filter == .screenshots ? shots?.matching(query) ?? []
+            : history?.matching(query).filter(filter.includes) ?? []
         let pinned = matches.filter(\.pinned)
         let recent = matches.filter { !$0.pinned }
         rows = []
@@ -743,9 +891,9 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         pasteboard.clearContents()
         if let text = item.text { pasteboard.setString(text, forType: .string) }
         // A video goes back as the file itself, or as its still if the file has gone.
-        if let path = item.filePath, FileManager.default.fileExists(atPath: path) {
+        if item.kind == .video, let path = item.filePath, FileManager.default.fileExists(atPath: path) {
             pasteboard.writeObjects([URL(fileURLWithPath: path) as NSURL])
-        } else if let data = item.image, let type = ClipboardImage.type(of: data) {
+        } else if let data = item.picture, let type = ClipboardImage.type(of: data) {
             pasteboard.setData(data, forType: type)
             if type != .png, type != .tiff, let tiff = NSImage(data: data)?.tiffRepresentation {
                 pasteboard.setData(tiff, forType: .tiff)
@@ -768,13 +916,13 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     }
 
     @objc private func toggleSelectedPin() {
-        guard let id = selected?.id else { return }
-        update { try history?.togglePin(id) }
+        guard let item = selected else { return }
+        update { try item.screenshot == true ? shots?.togglePin(item.id) : history?.togglePin(item.id) }
     }
 
     @objc private func deleteSelected() {
-        guard let id = selected?.id else { return }
-        update { try history?.delete(id) }
+        guard let item = selected else { return }
+        update { try item.screenshot == true ? shots?.delete(item.id) : history?.delete(item.id) }
     }
 
     @objc private func togglePause() {
@@ -816,7 +964,10 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Clear History")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        update { try history?.clear() }
+        update {
+            try history?.clear()
+            try shots?.clear()
+        }
     }
 }
 
