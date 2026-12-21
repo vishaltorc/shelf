@@ -5,12 +5,14 @@ enum ClipKind: String {
     case text = "Text"
     case image = "Image"
     case link = "Link"
+    case video = "Video"
 
     var symbol: String {
         switch self {
         case .text: return "text.alignleft"
         case .image: return "photo"
         case .link: return "link"
+        case .video: return "film"
         }
     }
 }
@@ -43,36 +45,52 @@ enum ClipFilter: Int, CaseIterable {
         case .all: return true
         case .pinned: return clip.pinned
         case .text: return clip.kind == .text
-        case .images: return clip.kind == .image
+        case .images: return clip.kind == .image || clip.kind == .video
         case .links: return clip.kind == .link
         }
     }
 }
 
-// Palette, 60/30/10. Base: deep teal-black window with slightly lighter teal-slate surfaces.
-// Accent: mint, the colour of a filled order on a trading terminal. It marks the selected clip,
-// the active tab and Copy, nothing else. Coral is the one warm colour and is kept for Delete.
+// Palette: Liquid Glass. The window is one sheet of system glass, so the base colour is whatever sits
+// behind it. Content on the glass uses the system's translucent fills and label colours, which follow
+// light and dark mode. Accent: the Mac's own accent colour, the one thing on the sheet that is opaque.
+// It marks the selected clip, the active tab and Copy, nothing else. Red is kept for Delete.
 enum ShelfColor {
-    static let window = solid(0x0F1A1E)
-    static let raised = solid(0x17262B)
-    static let hover = solid(0x1E3238)
-    static let well = solid(0x0A1316)
-    static let ink = solid(0xF6FEFD)
-    static let muted = solid(0x949E9C)
-    static let mint = solid(0x50D2C1)
-    static let mintBright = solid(0x97FCE4)
-    static let mintPressed = solid(0x3FB3A4)
-    static let mintInk = solid(0x04251F)
-    static let coral = solid(0xED7088)
-    static let line = NSColor(white: 1, alpha: 0.08)
-    static let grid = NSColor(white: 1, alpha: 0.03)
-    static let selected = mint.withAlphaComponent(0.10)
-    static let selectedLine = mint.withAlphaComponent(0.22)
+    static let ink = NSColor.labelColor
+    static let muted = NSColor.secondaryLabelColor
+    static let well = NSColor.quinarySystemFill
+    static let raised = NSColor.quaternarySystemFill
+    static let hover = NSColor.tertiarySystemFill
+    static let pressed = NSColor.secondarySystemFill
+    static let line = NSColor.separatorColor
+    static let accent = NSColor.controlAccentColor
+    static let accentInk = NSColor.white
+    static let danger = NSColor.systemRed
+    static var accentHover: NSColor { shade(.white, 0.14) }
+    static var accentPressed: NSColor { shade(.black, 0.14) }
+    static var selected: NSColor { accent.withAlphaComponent(0.20) }
+    static var selectedLine: NSColor { accent.withAlphaComponent(0.34) }
 
-    private static func solid(_ hex: UInt32) -> NSColor {
-        NSColor(srgbRed: Double((hex >> 16) & 255) / 255, green: Double((hex >> 8) & 255) / 255,
-                blue: Double(hex & 255) / 255, alpha: 1)
+    // The accent is a dynamic colour, so resolve it before mixing.
+    private static func shade(_ other: NSColor, _ amount: CGFloat) -> NSColor {
+        accent.usingColorSpace(.sRGB)?.blended(withFraction: amount, of: other) ?? accent
     }
+}
+
+// The sheet everything sits on: Liquid Glass where the system has it, a blur before that.
+private func glassSheet(holding content: NSView) -> NSView {
+    if #available(macOS 26.0, *) {
+        let glass = NSGlassEffectView()
+        glass.cornerRadius = 16
+        glass.contentView = content
+        return glass
+    }
+    let blur = NSVisualEffectView()
+    blur.material = .popover
+    blur.blendingMode = .behindWindow
+    blur.state = .active
+    stretch(content, in: blur)
+    return blur
 }
 
 private func label(_ text: String, size: CGFloat, weight: NSFont.Weight = .regular,
@@ -150,24 +168,10 @@ private class ShelfSurface: NSView {
     }
 }
 
-// The preview sits in a recessed well with a faint chart grid behind the content.
+// The preview sits in a slightly recessed well on the glass.
 private final class PreviewWell: NSView {
     override func draw(_ dirtyRect: NSRect) {
-        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
-        ShelfColor.well.setFill()
-        shape.fill()
-        NSGraphicsContext.saveGraphicsState()
-        shape.addClip()
-        ShelfColor.grid.setFill()
-        for x in stride(from: 24.0, to: bounds.width, by: 24) {
-            NSRect(x: x, y: 0, width: 1, height: bounds.height).fill(using: .sourceOver)
-        }
-        for y in stride(from: 24.0, to: bounds.height, by: 24) {
-            NSRect(x: 0, y: y, width: bounds.width, height: 1).fill(using: .sourceOver)
-        }
-        NSGraphicsContext.restoreGraphicsState()
-        ShelfColor.line.setStroke()
-        shape.stroke()
+        paint(bounds, fill: ShelfColor.well, stroke: ShelfColor.line, radius: 12)
     }
 }
 
@@ -275,7 +279,7 @@ final class ShelfButton: NSButton {
     private func refresh() {
         let color: NSColor
         switch style {
-        case .primary: color = isEnabled ? ShelfColor.mintInk : ShelfColor.muted
+        case .primary: color = isEnabled ? ShelfColor.accentInk : ShelfColor.muted
         case .tab: color = isCurrent || hovering ? ShelfColor.ink : ShelfColor.muted
         case .icon: color = hovering ? ShelfColor.ink : ShelfColor.muted
         case .secondary: color = tint ?? ShelfColor.ink
@@ -288,26 +292,29 @@ final class ShelfButton: NSButton {
     override var focusRingMaskBounds: NSRect { bounds }
 
     override func drawFocusRingMask() {
-        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        let radius = style == .tab ? 6 : bounds.height / 2
+        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        let round = bounds.height / 2
         switch style {
         case .tab:
             guard isCurrent else { return }
-            ShelfColor.mint.setFill()
-            NSRect(x: 0, y: isFlipped ? bounds.maxY - 2 : 0, width: bounds.width, height: 2).fill()
+            ShelfColor.accent.setFill()
+            NSBezierPath(roundedRect: NSRect(x: 0, y: isFlipped ? bounds.maxY - 2 : 0, width: bounds.width, height: 2),
+                         xRadius: 1, yRadius: 1).fill()
         case .icon:
-            if isHighlighted { paint(bounds.insetBy(dx: 3, dy: 3), fill: ShelfColor.raised, radius: 6) }
+            if isHighlighted { paint(bounds.insetBy(dx: 3, dy: 3), fill: ShelfColor.hover, radius: round - 3) }
         case .secondary:
-            let fill = isHighlighted ? ShelfColor.well : hovering ? ShelfColor.hover : ShelfColor.raised
-            paint(bounds, fill: fill, stroke: ShelfColor.line, radius: 6)
+            let fill = isHighlighted ? ShelfColor.pressed : hovering ? ShelfColor.hover : ShelfColor.raised
+            paint(bounds, fill: fill, stroke: ShelfColor.line, radius: round)
         case .primary:
             if !isEnabled {
-                paint(bounds, fill: ShelfColor.raised, stroke: ShelfColor.line, radius: 6)
+                paint(bounds, fill: ShelfColor.raised, stroke: ShelfColor.line, radius: round)
             } else {
-                let fill = isHighlighted ? ShelfColor.mintPressed : hovering ? ShelfColor.mintBright : ShelfColor.mint
-                paint(bounds, fill: fill, radius: 6)
+                let fill = isHighlighted ? ShelfColor.accentPressed : hovering ? ShelfColor.accentHover : ShelfColor.accent
+                paint(bounds, fill: fill, radius: round)
             }
         }
     }
@@ -316,8 +323,8 @@ final class ShelfButton: NSButton {
 final class ShelfRowBackground: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         let frame = bounds.insetBy(dx: 10, dy: 1)
-        paint(frame, fill: ShelfColor.selected, stroke: ShelfColor.selectedLine, radius: 6)
-        ShelfColor.mint.setFill()
+        paint(frame, fill: ShelfColor.selected, stroke: ShelfColor.selectedLine, radius: 10)
+        ShelfColor.accent.setFill()
         NSBezierPath(roundedRect: NSRect(x: frame.minX, y: frame.minY + 10, width: 2,
                                        height: max(0, frame.height - 20)), xRadius: 1, yRadius: 1).fill()
     }
@@ -356,7 +363,7 @@ private final class ThumbnailView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         let size = image.size
         guard size.width > 0, size.height > 0 else { return }
-        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+        let shape = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 8, yRadius: 8)
         NSGraphicsContext.saveGraphicsState()
         shape.addClip()
         let scale = max(bounds.width / size.width, bounds.height / size.height)
@@ -377,7 +384,7 @@ final class ShelfClipRow: NSTableCellView {
         if let thumbnail = ClipThumbnail.image(for: clip) {
             badge = ThumbnailView(thumbnail)
         } else {
-            badge = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 6)
+            badge = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 8)
             let icon = glyph(clip.kind.symbol, size: 12.5)
             place(icon, in: badge)
             NSLayoutConstraint.activate([
@@ -457,9 +464,10 @@ final class ShelfView: NSView {
     let status = label("", size: 11.5, color: ShelfColor.muted, digits: true)
     let copy = ShelfButton("Copy", symbol: "square.on.square", style: .primary)
     let pin = ShelfButton("Pin", symbol: "pin", style: .secondary)
-    let delete = ShelfButton("", symbol: "trash", style: .secondary, tint: ShelfColor.coral, description: "Delete clip")
+    let delete = ShelfButton("", symbol: "trash", style: .secondary, tint: ShelfColor.danger, description: "Delete clip")
     let filters = ClipFilter.allCases.map { ShelfButton($0.title, style: .tab) }
     private let image = PreviewImageView()
+    private let playMark = glyph("play.circle.fill", size: 40, color: .white)
     private let previewText = NSTextView()
     private let previewScroll = NSScrollView()
     private let noHistory = label("", size: 12.5, color: ShelfColor.muted)
@@ -478,16 +486,16 @@ final class ShelfView: NSView {
     required init?(coder: NSCoder) { nil }
 
     private func buildLayout() {
-        let background = ShelfSurface(ShelfColor.window)
-        stretch(background, in: self)
+        let background = NSView()
+        stretch(glassSheet(holding: background), in: self)
 
         let header = NSView()
-        let mark = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 6)
-        stretch(glyph("list.clipboard", size: 11, color: ShelfColor.mint), in: mark, inset: 5)
+        let mark = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 8)
+        stretch(glyph("list.clipboard", size: 11, color: ShelfColor.accent), in: mark, inset: 5)
         let brand = contentStack([mark, label("ClipShelf", size: 14, weight: .semibold)], spacing: 8)
         let local = contentStack([glyph("lock.fill", size: 10), label("On this Mac", size: 11.5, color: ShelfColor.muted)], spacing: 6)
         let headerRule = ShelfSurface(ShelfColor.line)
-        let searchBox = ShelfSurface(ShelfColor.well, stroke: ShelfColor.line, radius: 8)
+        let searchBox = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 18)
         let searchIcon = glyph("magnifyingglass", size: 13)
         let navigationRule = ShelfSurface(ShelfColor.line)
 
@@ -566,7 +574,7 @@ final class ShelfView: NSView {
             searchBox.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             searchBox.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             searchBox.heightAnchor.constraint(equalToConstant: 36),
-            searchIcon.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 12),
+            searchIcon.leadingAnchor.constraint(equalTo: searchBox.leadingAnchor, constant: 14),
             searchIcon.centerYAnchor.constraint(equalTo: searchBox.centerYAnchor),
             searchIcon.widthAnchor.constraint(equalToConstant: 16),
             search.leadingAnchor.constraint(equalTo: searchIcon.trailingAnchor, constant: 8),
@@ -627,8 +635,16 @@ final class ShelfView: NSView {
 
         content.clipsToBounds = true
         image.imageScaling = .scaleProportionallyDown
-        image.setAccessibilityLabel("Image preview")
+        image.setAccessibilityLabel("Preview")
         stretch(image, in: content, inset: 12)
+        playMark.shadow = {
+            let shadow = NSShadow()
+            shadow.shadowColor = NSColor.black.withAlphaComponent(0.45)
+            shadow.shadowBlurRadius = 8
+            return shadow
+        }()
+        playMark.setAccessibilityElement(false)
+        place(playMark, in: content)
 
         previewText.isEditable = false
         previewText.drawsBackground = false
@@ -651,6 +667,8 @@ final class ShelfView: NSView {
         }
         [content, previewTitle, previewDetail, buttons, copy].forEach { place($0, in: pane) }
         NSLayoutConstraint.activate([
+            playMark.centerXAnchor.constraint(equalTo: content.centerXAnchor),
+            playMark.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             noPreview.centerXAnchor.constraint(equalTo: content.centerXAnchor),
             noPreview.centerYAnchor.constraint(equalTo: content.centerYAnchor),
             content.topAnchor.constraint(equalTo: pane.topAnchor, constant: 14),
@@ -676,7 +694,7 @@ final class ShelfView: NSView {
     }
 
     private func keyCap(_ text: String) -> NSView {
-        let cap = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 4)
+        let cap = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 6)
         let key = label(text, size: 10.5, weight: .medium, color: ShelfColor.muted)
         place(key, in: cap)
         NSLayoutConstraint.activate([
@@ -703,8 +721,11 @@ final class ShelfView: NSView {
     func showPreview(_ clip: Clip?) {
         previewTitle.stringValue = clip?.title ?? "No clip selected"
         previewDetail.stringValue = clip.map {
-            "\($0.subtitle) · Copied \($0.date.formatted(.relative(presentation: .named)))"
+            let gone = $0.filePath.map { !FileManager.default.fileExists(atPath: $0) } ?? false
+            return "\($0.subtitle) · " + (gone ? "File moved or deleted"
+                                                : "Copied \($0.date.formatted(.relative(presentation: .named)))")
         } ?? " "
+        playMark.isHidden = clip?.kind != .video
         pin.setCaption(clip?.pinned == true ? "Unpin" : "Pin")
         [pin, delete, copy].forEach { $0.isEnabled = clip != nil }
         noPreview.isHidden = clip != nil

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Carbon
 import ImageIO
 import UniformTypeIdentifiers
@@ -82,16 +83,32 @@ enum ClipboardImage {
         return reducedPNG(from: source)
     }
 
-    static func read(from pasteboard: NSPasteboard) -> (data: Data, name: String?)? {
+    // The still shown for a copied video file. The video itself stays where it is on disk.
+    static func poster(file: URL) -> Data? {
+        guard file.isFileURL,
+              let type = try? file.resourceValues(forKeys: [.contentTypeKey]).contentType,
+              type.conforms(to: .movie) else { return nil }
+        let frames = AVAssetImageGenerator(asset: AVURLAsset(url: file))
+        frames.appliesPreferredTrackTransform = true
+        frames.maximumSize = CGSize(width: 1280, height: 1280)
+        // A second in skips the black frame many videos open on.
+        for seconds in [1.0, 0] {
+            let time = CMTime(seconds: seconds, preferredTimescale: 600)
+            if let frame = try? frames.copyCGImage(at: time, actualTime: nil) { return png(frame) }
+        }
+        return nil
+    }
+
+    static func read(from pasteboard: NSPasteboard) -> (data: Data, name: String?, path: String?)? {
         let types = pasteboard.types ?? []
         // Finder puts the file's icon next to the file URL as TIFF. Read the file, never the icon.
         if types.contains(.fileURL) {
             let files = pasteboard.readObjects(forClasses: [NSURL.self],
                                                options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
             for file in files {
-                if let image = capture(file: file) {
-                    return (image, file.deletingPathExtension().lastPathComponent)
-                }
+                let name = file.deletingPathExtension().lastPathComponent
+                if let image = capture(file: file) { return (image, name, nil) }
+                if let still = poster(file: file) { return (still, name, file.path) }
             }
             return nil
         }
@@ -100,7 +117,7 @@ enum ClipboardImage {
         }
         for type in candidates where types.contains(type) {
             if let data = pasteboard.data(forType: type), let image = capture(data: data) {
-                return (image, nil)
+                return (image, nil, nil)
             }
         }
         return nil
@@ -113,6 +130,10 @@ enum ClipboardImage {
             kCGImageSourceThumbnailMaxPixelSize: 2048
         ]
         guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return png(image)
+    }
+
+    private static func png(_ image: CGImage) -> Data? {
         let data = NSMutableData()
         guard let writer = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil) else { return nil }
         CGImageDestinationAddImage(writer, image, nil)
@@ -128,6 +149,17 @@ struct Clip: Codable, Identifiable {
     var pinned: Bool
     var source: String? = nil
     var imageName: String? = nil
+    var filePath: String? = nil
+
+    // Before 1.4 a Finder file copy saved the file's icon instead of the file: an unnamed
+    // 1024-pixel square TIFF. Files copied since then carry their name.
+    var isFinderIcon: Bool {
+        guard source == "Finder", imageName == nil, text == nil, let image,
+              image.starts(with: [0x4D, 0x4D, 0x00, 0x2A]),
+              let source = CGImageSourceCreateWithData(image as CFData, nil),
+              let details = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any] else { return false }
+        return details[kCGImagePropertyPixelWidth] as? Int == 1024 && details[kCGImagePropertyPixelHeight] as? Int == 1024
+    }
 
     var title: String {
         guard let text else { return imageName ?? "Image" }
@@ -137,6 +169,7 @@ struct Clip: Codable, Identifiable {
     }
 
     var kind: ClipKind {
+        if filePath != nil { return .video }
         if image != nil { return .image }
         guard let candidate = text?.trimmingCharacters(in: .whitespacesAndNewlines),
               !candidate.contains(where: \.isWhitespace),
@@ -164,6 +197,8 @@ final class History {
         )
         if FileManager.default.fileExists(atPath: file.path) {
             entries = try JSONDecoder().decode([Clip].self, from: Data(contentsOf: file))
+            // Those icons can't be turned back into the pictures, so they are dropped.
+            entries.removeAll(where: \.isFinderIcon)
         }
     }
 
@@ -176,17 +211,18 @@ final class History {
         return matches.filter(\.pinned) + matches.filter { !$0.pinned }
     }
 
-    func capture(text: String?, image: Data?, source: String? = nil, imageName: String? = nil) throws {
+    func capture(text: String?, image: Data?, source: String? = nil, imageName: String? = nil,
+                 filePath: String? = nil) throws {
         var updated = entries
-        if let index = updated.firstIndex(where: { $0.text == text && $0.image == image }) {
+        if let index = updated.firstIndex(where: { $0.text == text && $0.image == image && $0.filePath == filePath }) {
             let item = updated.remove(at: index)
             if index == 0 && (source == nil || item.source == source) &&
                 (imageName == nil || item.imageName == imageName) { return }
             updated.insert(Clip(id: item.id, text: text, image: image, date: Date(), pinned: item.pinned,
-                                source: source ?? item.source, imageName: imageName ?? item.imageName), at: 0)
+                                source: source ?? item.source, imageName: imageName ?? item.imageName, filePath: filePath), at: 0)
         } else {
             updated.insert(Clip(id: UUID(), text: text, image: image, date: Date(), pinned: false,
-                                source: source, imageName: imageName), at: 0)
+                                source: source, imageName: imageName, filePath: filePath), at: 0)
         }
         try save(trimmed(updated))
     }
@@ -329,8 +365,8 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         window.titlebarAppearsTransparent = true
         window.delegate = self
         window.contentMinSize = NSSize(width: 640, height: 440)
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = ShelfColor.window
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.isReleasedWhenClosed = false
         window.isFloatingPanel = true
         window.hidesOnDeactivate = false
@@ -526,7 +562,10 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         let text = rawText.flatMap { !$0.isEmpty && $0.utf8.count <= 256_000 ? $0 : nil }
         guard pasteboard.changeCount == observed, text != nil || image != nil else { return }
         let source = ProcessInfo.processInfo.systemUptime - lastActivation > 0.45 ? lastExternalApp?.localizedName : nil
-        update { try history?.capture(text: text, image: image?.data, source: source, imageName: image?.name) }
+        update {
+            try history?.capture(text: text, image: image?.data, source: source, imageName: image?.name,
+                                 filePath: image?.path)
+        }
     }
 
     @objc private func showHistory() {
@@ -557,7 +596,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
         window.makeFirstResponder(search)
         if let editor = search.currentEditor() as? NSTextView {
-            editor.insertionPointColor = ShelfColor.mint
+            editor.insertionPointColor = ShelfColor.accent
             editor.selectAll(nil)
         }
     }
@@ -703,7 +742,10 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
         pasteboard.clearContents()
         if let text = item.text { pasteboard.setString(text, forType: .string) }
-        if let data = item.image, let type = ClipboardImage.type(of: data) {
+        // A video goes back as the file itself, or as its still if the file has gone.
+        if let path = item.filePath, FileManager.default.fileExists(atPath: path) {
+            pasteboard.writeObjects([URL(fileURLWithPath: path) as NSURL])
+        } else if let data = item.image, let type = ClipboardImage.type(of: data) {
             pasteboard.setData(data, forType: type)
             if type != .png, type != .tiff, let tiff = NSImage(data: data)?.tiffRepresentation {
                 pasteboard.setData(tiff, forType: .tiff)
