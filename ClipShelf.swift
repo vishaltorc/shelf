@@ -1,7 +1,10 @@
 import AppKit
 import AVFoundation
 import Carbon
+import CommonCrypto
+import CryptoKit
 import ImageIO
+import LocalAuthentication
 import UniformTypeIdentifiers
 
 struct ReleaseChannel {
@@ -141,6 +144,16 @@ enum ClipboardImage {
     }
 }
 
+// A saved file that no longer decodes is moved aside, so one bad file can't stop the app opening.
+func readSaved<Value: Decodable>(_ type: Value.Type, from file: URL) -> Value? {
+    guard let data = try? Data(contentsOf: file) else { return nil }
+    if let value = try? JSONDecoder().decode(type, from: data) { return value }
+    let spare = file.appendingPathExtension("damaged")
+    try? FileManager.default.removeItem(at: spare)
+    try? FileManager.default.moveItem(at: file, to: spare)
+    return nil
+}
+
 struct Clip: Codable, Identifiable {
     let id: UUID
     let text: String?
@@ -151,10 +164,18 @@ struct Clip: Codable, Identifiable {
     var imageName: String? = nil
     var filePath: String? = nil
     var screenshot: Bool? = nil
+    var label: String? = nil
+    var account: String? = nil
+    var note: String? = nil
+    var saved: ClipKind? = nil
 
     // A screenshot's picture stays in its file and is read when it is shown or copied.
     var picture: Data? {
         if let image { return image }
+        if saved == .download, let filePath {
+            let file = URL(fileURLWithPath: filePath)
+            return ClipboardImage.capture(file: file) ?? ClipboardImage.poster(file: file)
+        }
         guard screenshot == true, let filePath else { return nil }
         return try? Data(contentsOf: URL(fileURLWithPath: filePath))
     }
@@ -170,6 +191,7 @@ struct Clip: Codable, Identifiable {
     }
 
     var title: String {
+        if let label { return label }
         guard let text else { return imageName ?? "Image" }
         let line = text.split(whereSeparator: \.isNewline)
             .map { $0.trimmingCharacters(in: .whitespaces) }.first { !$0.isEmpty } ?? "Whitespace"
@@ -177,6 +199,7 @@ struct Clip: Codable, Identifiable {
     }
 
     var kind: ClipKind {
+        if let saved { return saved }
         if screenshot == true { return .screenshot }
         if filePath != nil { return .video }
         if image != nil { return .image }
@@ -188,7 +211,9 @@ struct Clip: Codable, Identifiable {
     }
 
     var subtitle: String {
-        [kind.rawValue, source].compactMap { $0 }.joined(separator: " · ")
+        if kind == .social { return text.flatMap { URL(string: $0)?.host } ?? kind.rawValue }
+        if kind == .secret { return account ?? kind.rawValue }
+        return [kind.rawValue, source].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -204,11 +229,9 @@ final class History {
             at: file.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        if FileManager.default.fileExists(atPath: file.path) {
-            entries = try JSONDecoder().decode([Clip].self, from: Data(contentsOf: file))
-            // Those icons can't be turned back into the pictures, so they are dropped.
-            entries.removeAll(where: \.isFinderIcon)
-        }
+        entries = readSaved([Clip].self, from: file) ?? []
+        // Those icons can't be turned back into the pictures, so they are dropped.
+        entries.removeAll(where: \.isFinderIcon)
     }
 
     func matching(_ query: String) -> [Clip] {
@@ -262,11 +285,12 @@ final class History {
 
     private func save(_ updated: [Clip]) throws {
         try JSONEncoder().encode(updated).write(to: file, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         entries = updated
     }
 }
 
-// The screenshots macOS saves to disk. ClipShelf keeps its own copy of the newest 20,
+// The screenshots macOS saves to disk. ClipShelf keeps its own copy of the newest ones,
 // so they outlive the originals, and shows them on their own tab.
 final class ScreenshotShelf {
     private struct Shot: Codable {
@@ -284,10 +308,14 @@ final class ScreenshotShelf {
 
     private static let mark = "com.apple.metadata:kMDItemIsScreenCapture"
     private let folder: URL
-    private let limit = 20
+    static let limits = 1...100_000
+    static let choices = [10, 20, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000]
+    private(set) var limit: Int
     private var index = Index()
     private var watcher: DispatchSourceFileSystemObject?
     private var watched: URL?
+    // True when macOS won't let ClipShelf read the screenshot folder.
+    private(set) var blocked = false
 
     // Where macOS is set to save screenshots. The Desktop unless the user chose somewhere else.
     static var systemFolder: URL {
@@ -297,11 +325,11 @@ final class ScreenshotShelf {
 
     init(folder: URL) throws {
         self.folder = folder
+        let saved = UserDefaults.standard.integer(forKey: "screenshotLimit")
+        limit = Self.limits.contains(saved) ? saved : 20
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        if let data = try? Data(contentsOf: folder.appendingPathComponent("index.json")) {
-            index = try JSONDecoder().decode(Index.self, from: data)
-        }
+        index = readSaved(Index.self, from: folder.appendingPathComponent("index.json")) ?? Index()
     }
 
     func matching(_ query: String) -> [Clip] {
@@ -317,7 +345,11 @@ final class ScreenshotShelf {
         let keys: Set<URLResourceKey> = [.creationDateKey, .contentTypeKey, .fileSizeKey]
         guard let files = try? FileManager.default.contentsOfDirectory(
             at: source, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
-        ) else { return }
+        ) else {
+            blocked = FileManager.default.fileExists(atPath: source.path)
+            return
+        }
+        blocked = false
         let seen = index.newest ?? .distantPast
         let fresh = files.compactMap { file -> (file: URL, date: Date)? in
             guard let details = try? file.resourceValues(forKeys: keys), let date = details.creationDate, date > seen,
@@ -374,11 +406,24 @@ final class ScreenshotShelf {
         try save(Index(newest: index.newest))
     }
 
+    // How many saved copies a smaller number would remove.
+    func surplus(keeping count: Int) -> Int {
+        max(0, index.shots.filter { !$0.pinned }.count - count)
+    }
+
+    // A smaller number removes the oldest unpinned copies straight away.
+    func keep(_ count: Int) throws {
+        let previous = limit
+        limit = min(max(count, Self.limits.lowerBound), Self.limits.upperBound)
+        do { try save(index) } catch { limit = previous; throw error }
+        UserDefaults.standard.set(limit, forKey: "screenshotLimit")
+    }
+
     private func file(_ shot: Shot) -> URL {
         folder.appendingPathComponent(shot.id.uuidString).appendingPathExtension(shot.type)
     }
 
-    // Keeps pins and the newest 20, then removes the copies that fell off. The originals are never touched.
+    // Keeps pins and the newest few, up to the limit, then removes the copies that fell off. The originals are never touched.
     private func save(_ candidate: Index) throws {
         var updated = candidate
         var count = 0
@@ -396,7 +441,304 @@ final class ScreenshotShelf {
     }
 }
 
+// One thing the user saved by hand: a profile link, or a password in the vault.
+struct SavedEntry: Codable, Equatable {
+    var id = UUID()
+    var name: String
+    var account = ""
+    var value: String
+    var note = ""
+    var date = Date()
+
+    func clip(_ kind: ClipKind) -> Clip {
+        Clip(id: id, text: value, image: nil, date: date, pinned: false, label: name,
+             account: account.isEmpty ? nil : account, note: note.isEmpty ? nil : note, saved: kind)
+    }
+
+    func matches(_ query: String) -> Bool {
+        query.isEmpty || [name, account, note].contains { $0.localizedStandardContains(query) }
+    }
+}
+
+// The newest files in the Downloads folder. Nothing is copied or stored: the tab is a live view,
+// and Copy puts the file itself on the clipboard.
+final class RecentDownloads {
+    private let folder: URL
+    private let limit = 30
+    private let unfinished: Set<String> = ["download", "crdownload", "part", "partial", "tmp"]
+    // True when macOS won't let ClipShelf read the folder.
+    private(set) var blocked = false
+
+    init(folder: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) {
+        self.folder = folder
+    }
+
+    func matching(_ query: String) -> [Clip] {
+        let keys: Set<URLResourceKey> = [.addedToDirectoryDateKey, .creationDateKey, .fileSizeKey, .isDirectoryKey]
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: folder, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles]
+        ) else {
+            blocked = FileManager.default.fileExists(atPath: folder.path)
+            return []
+        }
+        blocked = false
+        return files.compactMap { file -> Clip? in
+            let name = file.lastPathComponent
+            guard !unfinished.contains(file.pathExtension.lowercased()),
+                  query.isEmpty || name.localizedStandardContains(query),
+                  let details = try? file.resourceValues(forKeys: keys),
+                  let date = details.addedToDirectoryDate ?? details.creationDate else { return nil }
+            let size = details.isDirectory == true ? "Folder"
+                : ByteCountFormatter.string(fromByteCount: Int64(details.fileSize ?? 0), countStyle: .file)
+            return Clip(id: Self.id(for: file), text: nil, image: nil, date: date, pinned: false, source: size,
+                        imageName: name, filePath: file.path, saved: .download)
+        }.sorted { $0.date > $1.date }.prefix(limit).map { $0 }
+    }
+
+    // The same file keeps the same id, so the selection survives a refresh.
+    private static func id(for file: URL) -> UUID {
+        let hash = Array(SHA256.hash(data: Data(file.path.utf8)).prefix(16))
+        return UUID(uuid: (hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7],
+                           hash[8], hash[9], hash[10], hash[11], hash[12], hash[13], hash[14], hash[15]))
+    }
+}
+
+// The user's own profile links, kept in a plain file: they are public addresses.
+final class SocialLinks {
+    private(set) var entries: [SavedEntry] = []
+    private let file: URL
+
+    init(file: URL) throws {
+        self.file = file
+        entries = readSaved([SavedEntry].self, from: file) ?? []
+    }
+
+    func matching(_ query: String) -> [Clip] {
+        entries.filter { $0.matches(query) || $0.value.localizedStandardContains(query) }.map { $0.clip(.social) }
+    }
+
+    func put(_ entry: SavedEntry) throws {
+        var updated = entries
+        if let position = updated.firstIndex(where: { $0.id == entry.id }) {
+            updated[position] = entry
+        } else {
+            updated.append(entry)
+        }
+        try save(updated)
+    }
+
+    func delete(_ id: UUID) throws {
+        try save(entries.filter { $0.id != id })
+    }
+
+    private func save(_ updated: [SavedEntry]) throws {
+        try JSONEncoder().encode(updated).write(to: file, options: .atomic)
+        entries = updated
+    }
+}
+
+// Passwords and private notes, in one file on this Mac. The file is encrypted to a key that lives in
+// the Secure Enclave and only works after Touch ID or the Mac's password, so the lock is the chip's,
+// not a check in this app. Saving uses the public half of the key and needs no unlock.
+final class Vault {
+    enum Failure: LocalizedError {
+        case noSecureEnclave, locked, damaged, wrongPassword
+
+        var errorDescription: String? {
+            switch self {
+            case .noSecureEnclave: return "This Mac has no Secure Enclave, so the vault can't be locked."
+            case .locked: return "Unlock the vault first."
+            case .damaged: return "The vault file can't be read."
+            case .wrongPassword: return "That password doesn't open this backup, or the file is damaged."
+            }
+        }
+    }
+
+    // The Secure Enclave key, as the blob only this Mac's chip can use.
+    private struct Lock: Codable {
+        let key: Data
+    }
+
+    struct Opened {
+        let entries: [SavedEntry]
+        fileprivate let key: Data?
+    }
+
+    private struct Sealed: Codable {
+        let sender: Data
+        let box: Data
+    }
+
+    private let folder: URL
+    private let presence: SecAccessControlCreateFlags
+    private var entries: [SavedEntry]?
+    // The key that decrypted the vault. Saves go to this key and no other, so swapping the key
+    // file on disk can't redirect what is saved next to somebody else's key.
+    private var key: Data?
+
+    private var lockFile: URL { folder.appendingPathComponent("vault.key") }
+    private var sealedFile: URL { folder.appendingPathComponent("vault.sealed") }
+    var isLocked: Bool { entries == nil }
+    var isEmpty: Bool { !FileManager.default.fileExists(atPath: sealedFile.path) }
+
+    init(folder: URL, presence: SecAccessControlCreateFlags = .userPresence) {
+        self.folder = folder
+        self.presence = presence
+    }
+
+    func matching(_ query: String) -> [Clip] {
+        (entries ?? []).filter { $0.matches(query) }.map { $0.clip(.secret) }
+    }
+
+    func entry(_ id: UUID) -> SavedEntry? {
+        entries?.first { $0.id == id }
+    }
+
+    // Decrypts the vault. This is the call that shows Touch ID, so run it off the main thread
+    // and hand the result to accept(_:).
+    func open(reason: String) throws -> Opened {
+        if isEmpty { return Opened(entries: [], key: nil) }
+        guard SecureEnclave.isAvailable else { throw Failure.noSecureEnclave }
+        guard let lock = try? JSONDecoder().decode(Lock.self, from: Data(contentsOf: lockFile)),
+              let sealed = try? JSONDecoder().decode(Sealed.self, from: Data(contentsOf: sealedFile)) else {
+            throw Failure.damaged
+        }
+        let context = LAContext()
+        context.localizedReason = reason
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: lock.key,
+                                                                 authenticationContext: context)
+        let secret = try key.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(x963Representation: sealed.sender))
+        let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: sealed.box), using: Self.cipherKey(secret))
+        return Opened(entries: try JSONDecoder().decode([SavedEntry].self, from: plain), key: lock.key)
+    }
+
+    func accept(_ opened: Opened) {
+        entries = opened.entries
+        key = opened.key
+    }
+
+    func lock() {
+        entries = nil
+        key = nil
+    }
+
+    func put(_ entry: SavedEntry) throws {
+        guard var updated = entries else { throw Failure.locked }
+        if let position = updated.firstIndex(where: { $0.id == entry.id }) {
+            updated[position] = entry
+        } else {
+            updated.append(entry)
+        }
+        try save(updated)
+    }
+
+    func delete(_ id: UUID) throws {
+        guard let entries else { throw Failure.locked }
+        try save(entries.filter { $0.id != id })
+    }
+
+    private func save(_ updated: [SavedEntry]) throws {
+        // An empty vault always gets a new key, never one that was already lying on disk.
+        let key = try self.key ?? newKey()
+        let receiver = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: key).publicKey
+        // A fresh sender key each save, so no two saved files share an encryption key.
+        let sender = P256.KeyAgreement.PrivateKey()
+        let secret = try sender.sharedSecretFromKeyAgreement(with: receiver)
+        guard let box = try AES.GCM.seal(JSONEncoder().encode(updated), using: Self.cipherKey(secret)).combined else {
+            throw Failure.damaged
+        }
+        let sealed = Sealed(sender: sender.publicKey.x963Representation, box: box)
+        // The key file is written back too, in case it was swapped or removed while the vault was open.
+        try JSONEncoder().encode(Lock(key: key)).write(to: lockFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockFile.path)
+        try JSONEncoder().encode(sealed).write(to: sealedFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: sealedFile.path)
+        entries = updated
+        self.key = key
+    }
+
+    private func newKey() throws -> Data {
+        guard SecureEnclave.isAvailable else { throw Failure.noSecureEnclave }
+        var failure: Unmanaged<CFError>?
+        guard let access = SecAccessControlCreateWithFlags(nil, kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                                                           presence.union(.privateKeyUsage), &failure) else {
+            throw failure?.takeRetainedValue() ?? Failure.noSecureEnclave
+        }
+        let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(accessControl: access).dataRepresentation
+        try JSONEncoder().encode(Lock(key: key)).write(to: lockFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockFile.path)
+        return key
+    }
+
+    // Adds a backup's items, replacing any that are already here.
+    func merge(_ incoming: [SavedEntry]) throws {
+        guard var updated = entries else { throw Failure.locked }
+        for entry in incoming {
+            if let position = updated.firstIndex(where: { $0.id == entry.id }) {
+                updated[position] = entry
+            } else {
+                updated.append(entry)
+            }
+        }
+        try save(updated)
+    }
+
+    // A backup is locked with a password instead of this Mac's chip, so it can be restored anywhere.
+    private struct Backup: Codable {
+        var version = 1
+        let salt: Data
+        let rounds: UInt32
+        let box: Data
+    }
+
+    static let shortestBackupPassword = 8
+
+    static func backup(_ entries: [SavedEntry], password: String) throws -> Data {
+        var salt = Data(count: 16)
+        guard salt.withUnsafeMutableBytes({ SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }) == errSecSuccess,
+              let box = try AES.GCM.seal(JSONEncoder().encode(entries),
+                                         using: backupKey(password, salt: salt, rounds: 600_000)).combined else {
+            throw Failure.damaged
+        }
+        return try JSONEncoder().encode(Backup(salt: salt, rounds: 600_000, box: box))
+    }
+
+    static func restore(_ data: Data, password: String) throws -> [SavedEntry] {
+        // The limits stop a doctored file from tying the Mac up for hours.
+        guard let backup = try? JSONDecoder().decode(Backup.self, from: data), backup.version == 1,
+              backup.salt.count == 16, (100_000...5_000_000).contains(backup.rounds) else { throw Failure.damaged }
+        guard let plain = try? AES.GCM.open(AES.GCM.SealedBox(combined: backup.box),
+                                            using: backupKey(password, salt: backup.salt, rounds: backup.rounds)),
+              let entries = try? JSONDecoder().decode([SavedEntry].self, from: plain) else { throw Failure.wrongPassword }
+        return entries
+    }
+
+    // PBKDF2 makes each password guess slow, which is what protects a backup that leaves this Mac.
+    private static func backupKey(_ password: String, salt: Data, rounds: UInt32) throws -> SymmetricKey {
+        var key = [UInt8](repeating: 0, count: 32)
+        let status = salt.withUnsafeBytes { salt in
+            CCKeyDerivationPBKDF(CCPBKDFAlgorithm(kCCPBKDF2), password, password.utf8.count,
+                                 salt.bindMemory(to: UInt8.self).baseAddress, salt.count,
+                                 CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256), rounds, &key, key.count)
+        }
+        guard status == kCCSuccess else { throw Failure.damaged }
+        return SymmetricKey(data: key)
+    }
+
+    private static func cipherKey(_ secret: SharedSecret) -> SymmetricKey {
+        secret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: Data(),
+                                       sharedInfo: Data("ClipShelf vault 1".utf8), outputByteCount: 32)
+    }
+}
+
 final class HistoryPanel: NSPanel {
+    var hidden: (() -> Void)?
+
+    override func orderOut(_ sender: Any?) {
+        super.orderOut(sender)
+        hidden?()
+    }
+
     override var canBecomeKey: Bool { true }
 
     override func cancelOperation(_ sender: Any?) {
@@ -419,6 +761,11 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     private var changeCount = NSPasteboard.general.changeCount
     private var history: History?
     private var shots: ScreenshotShelf?
+    private var socials: SocialLinks?
+    private let downloads = RecentDownloads()
+    private var vault: Vault?
+    private var authenticating = false
+    private var copiedSecret: Int?
     private var rows: [Row] = []
     private var filter = ClipFilter.all
     private var paused = false
@@ -439,7 +786,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     private var lastActivation = ProcessInfo.processInfo.systemUptime
     private let appID = Bundle.main.bundleIdentifier
     private let window = HistoryPanel(
-        contentRect: NSRect(x: 0, y: 0, width: 720, height: 500),
+        contentRect: NSRect(x: 0, y: 0, width: 800, height: 500),
         styleMask: [.titled, .closable, .miniaturizable, .resizable, .nonactivatingPanel, .fullSizeContentView],
         backing: .buffered, defer: false
     )
@@ -460,6 +807,8 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             )
             history = try History(file: support.appendingPathComponent("ClipShelf/history.json"))
             shots = try ScreenshotShelf(folder: support.appendingPathComponent("ClipShelf/Screenshots"))
+            socials = try SocialLinks(file: support.appendingPathComponent("ClipShelf/socials.json"))
+            vault = Vault(folder: support.appendingPathComponent("ClipShelf"))
         } catch {
             NSApp.presentError(error)
             NSApp.terminate(nil)
@@ -505,7 +854,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.delegate = self
-        window.contentMinSize = NSSize(width: 640, height: 440)
+        window.contentMinSize = NSSize(width: 770, height: 440)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.isReleasedWhenClosed = false
@@ -527,6 +876,25 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             button.target = self
             button.action = #selector(changeFilter(_:))
         }
+        // The vault locks whenever the panel goes away, and the panel never reopens on it.
+        window.hidden = { [weak self] in
+            guard let self, !self.authenticating else { return }
+            self.vault?.lock()
+            guard self.filter == .vault else { return }
+            // Reloading drops the passwords the list and preview were still holding.
+            self.filter = .all
+            self.reload()
+        }
+        shelf.add.target = self
+        shelf.add.action = #selector(addEntry)
+        shelf.unlock.target = self
+        shelf.unlock.action = #selector(unlockVault)
+        shelf.finder.target = self
+        shelf.finder.action = #selector(showSelectedInFinder)
+        shelf.edit.target = self
+        shelf.edit.action = #selector(editSelected)
+        shelf.keep.target = self
+        shelf.keep.action = #selector(showKeepChoices(_:))
         shelf.copy.target = self
         shelf.copy.action = #selector(copySelected)
         shelf.pin.target = self
@@ -548,6 +916,9 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         add(paused ? "Resume Capture" : "Pause Capture", #selector(togglePause))
         add(skipNext ? "Cancel Skip" : "Skip Next Copy", #selector(toggleSkip))
         add("Manage App Exclusions…", #selector(manageExclusions))
+        add("Screenshots to Keep…", #selector(chooseScreenshotLimit))
+        add("Back Up Vault…", #selector(backUpVault))
+        add("Restore Vault…", #selector(restoreVault))
         add("Clear All History…", #selector(clearHistory))
         menu.addItem(.separator())
         let updateTitle = releaseChannel == nil ? "Update ClipShelf…" : "Check for Updates…"
@@ -686,6 +1057,8 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         let observed = pasteboard.changeCount
         guard observed != changeCount else { return }
         changeCount = observed
+        // Anything copied out of the open vault must not land in the plain history file.
+        guard !(filter == .vault && window.isVisible) else { return }
         guard !paused else { return }
         if skipNext {
             toggleSkip()
@@ -749,16 +1122,103 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        if window.attachedSheet == nil {
+        // Touch ID takes the keyboard while it asks. The panel waits for it.
+        if window.attachedSheet == nil && !authenticating {
             window.orderOut(nil)
         }
     }
 
     @objc private func changeFilter(_ sender: NSButton) {
         guard let selectedFilter = ClipFilter(rawValue: sender.tag) else { return }
+        if filter == .vault && selectedFilter != .vault { vault?.lock() }
         filter = selectedFilter
         reload()
         window.makeFirstResponder(search)
+        if filter == .vault { unlockVault() }
+    }
+
+    @objc private func unlockVault() {
+        guard let vault, vault.isLocked, !authenticating else { return }
+        authenticating = true
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try vault.open(reason: "open your ClipShelf vault") }
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.authenticating = false
+                if case .success(let entries) = result, self.filter == .vault { vault.accept(entries) }
+                self.window.makeKeyAndOrderFront(nil)
+                self.reload()
+                self.window.makeFirstResponder(self.search)
+                if case .failure(let error) = result {
+                    self.shelf.status.stringValue = error is Vault.Failure ? error.localizedDescription : "The vault stayed locked"
+                    self.shelf.status.toolTip = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    @objc private func showSelectedInFinder() {
+        guard let path = selected?.filePath, FileManager.default.fileExists(atPath: path) else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        window.orderOut(nil)
+    }
+
+    @objc private func addEntry() {
+        askEntry(nil, secret: filter == .vault)
+    }
+
+    @objc private func editSelected() {
+        guard let item = selected else { return }
+        if item.kind == .secret, let entry = vault?.entry(item.id) {
+            askEntry(entry, secret: true)
+        } else if item.kind == .social, let entry = socials?.entries.first(where: { $0.id == item.id }) {
+            askEntry(entry, secret: false)
+        }
+    }
+
+    private func askEntry(_ existing: SavedEntry?, secret: Bool) {
+        func field(_ placeholder: String, _ value: String?, hidden: Bool = false) -> NSTextField {
+            let field = hidden ? NSSecureTextField() : NSTextField()
+            field.placeholderString = placeholder
+            field.stringValue = value ?? ""
+            field.widthAnchor.constraint(equalToConstant: 300).isActive = true
+            return field
+        }
+        let name = field(secret ? "Name, such as Gmail" : "Name, such as Instagram", existing?.name)
+        let account = field("Username or email", existing?.account)
+        let value = field(secret ? "Password" : "Link to your profile", existing?.value, hidden: secret)
+        let note = field("Notes", existing?.note)
+        let fields = secret ? [name, account, value, note] : [name, value]
+        let form = NSStackView(views: fields)
+        form.orientation = .vertical
+        form.alignment = .leading
+        form.spacing = 8
+        form.frame = NSRect(x: 0, y: 0, width: 300, height: CGFloat(fields.count) * 30 - 8)
+        for (field, next) in zip(fields, fields.dropFirst()) { field.nextKeyView = next }
+
+        let alert = NSAlert()
+        alert.messageText = existing.map { "Edit \($0.name)" } ?? (secret ? "Add to the vault" : "Add a profile link")
+        alert.informativeText = secret
+            ? "Kept encrypted on this Mac only. It opens with Touch ID or your Mac password."
+            : "Save a link once, then copy it from the Socials tab."
+        alert.accessoryView = form
+        alert.window.initialFirstResponder = name
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard let self, response == .alertFirstButtonReturn else { return }
+            var entry = existing ?? SavedEntry(name: "", value: "")
+            entry.name = name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            entry.account = account.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            entry.note = note.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let link = value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            entry.value = secret ? value.stringValue : link.isEmpty || link.contains("://") ? link : "https://" + link
+            guard !entry.name.isEmpty, !entry.value.isEmpty else {
+                self.shelf.status.stringValue = "Not saved: it needs a name and a \(secret ? "password" : "link")"
+                return
+            }
+            self.update { try secret ? self.vault?.put(entry) : self.socials?.put(entry) }
+        }
     }
 
     @objc private func clearSearch() {
@@ -770,15 +1230,27 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
 
     private func reload() {
         let selectedID = selected?.id
+        // While the vault is on screen the panel stays out of screenshots and screen sharing.
+        window.sharingType = filter == .vault ? .none : .readOnly
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         shelf.clearSearch.isHidden = search.stringValue.isEmpty
-        let matches = filter == .screenshots ? shots?.matching(query) ?? []
-            : history?.matching(query).filter(filter.includes) ?? []
+        let matches: [Clip]
+        switch filter {
+        case .screenshots: matches = shots?.matching(query) ?? []
+        case .downloads: matches = downloads.matching(query)
+        case .socials: matches = socials?.matching(query) ?? []
+        case .vault: matches = vault?.matching(query) ?? []
+        default: matches = history?.matching(query).filter(filter.includes) ?? []
+        }
         let pinned = matches.filter(\.pinned)
         let recent = matches.filter { !$0.pinned }
         rows = []
         if !pinned.isEmpty { rows += [.heading("Pinned")] + pinned.map(Row.clip) }
-        if !recent.isEmpty { rows += [.heading("Recent")] + recent.map(Row.clip) }
+        if [.downloads, .socials, .vault].contains(filter) {
+            rows = matches.map(Row.clip)
+        } else if !recent.isEmpty {
+            rows += [.heading("Recent")] + recent.map(Row.clip)
+        }
         table.reloadData()
 
         if let row = selectedID.flatMap({ id in rows.firstIndex { $0.item?.id == id } }) ??
@@ -791,7 +1263,8 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         updatePreview()
         let message = paused ? "Capture paused" : skipNext ? "Next copy will be skipped" : nil
         shelf.showResults(count: matches.count, filter: filter, searching: !query.isEmpty, message: message,
-                          hotkey: hotkey != nil)
+                          hotkey: hotkey != nil, keeping: shots?.limit,
+                          locked: filter == .vault && vault?.isLocked != false, blocked: filter == .downloads ? downloads.blocked : filter == .screenshots && shots?.blocked == true)
     }
 
     private var selected: Clip? {
@@ -857,7 +1330,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             case 60..<1440: time = "\(minutes / 60)h"
             default: time = clip.date.formatted(.dateTime.month(.abbreviated).day())
             }
-            return ShelfClipRow(clip, time: time)
+            return ShelfClipRow(clip, time: clip.kind == .social || clip.kind == .secret ? "" : time)
         }
     }
 
@@ -890,8 +1363,13 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
         pasteboard.clearContents()
         if let text = item.text { pasteboard.setString(text, forType: .string) }
+        // Other clipboard managers leave a copy marked this way alone.
+        if item.kind == .secret {
+            pasteboard.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        }
         // A video goes back as the file itself, or as its still if the file has gone.
-        if item.kind == .video, let path = item.filePath, FileManager.default.fileExists(atPath: path) {
+        if item.kind == .video || item.kind == .download, let path = item.filePath,
+           FileManager.default.fileExists(atPath: path) {
             pasteboard.writeObjects([URL(fileURLWithPath: path) as NSURL])
         } else if let data = item.picture, let type = ClipboardImage.type(of: data) {
             pasteboard.setData(data, forType: type)
@@ -900,6 +1378,12 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             }
         }
         changeCount = pasteboard.changeCount
+        copiedSecret = item.kind == .secret ? changeCount : nil
+        if let copiedSecret {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
+                if self?.copiedSecret == copiedSecret { self?.clearCopiedSecret() }
+            }
+        }
         window.orderOut(nil)
         if target?.isActive == false { target?.activate(options: []) }
         guard paste, let target else { return }
@@ -915,14 +1399,38 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
     }
 
+    // Takes a copied password back off the clipboard, unless something else has replaced it.
+    private func clearCopiedSecret() {
+        guard let copied = copiedSecret else { return }
+        copiedSecret = nil
+        guard pasteboard.changeCount == copied else { return }
+        pasteboard.clearContents()
+        changeCount = pasteboard.changeCount
+    }
+
+    func applicationWillTerminate(_ notification: Notification) { clearCopiedSecret() }
+
     @objc private func toggleSelectedPin() {
-        guard let item = selected else { return }
+        guard let item = selected, item.saved == nil else { return }
         update { try item.screenshot == true ? shots?.togglePin(item.id) : history?.togglePin(item.id) }
     }
 
     @objc private func deleteSelected() {
         guard let item = selected else { return }
-        update { try item.screenshot == true ? shots?.delete(item.id) : history?.delete(item.id) }
+        switch item.kind {
+        case .screenshot: update { try shots?.delete(item.id) }
+        case .social: update { try socials?.delete(item.id) }
+        case .secret:
+            let alert = NSAlert()
+            alert.messageText = "Delete \(item.title) from the vault?"
+            alert.informativeText = "The password can't be brought back."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Delete")
+            alert.beginSheetModal(for: window) { [weak self] response in
+                if response == .alertSecondButtonReturn { self?.update { try self?.vault?.delete(item.id) } }
+            }
+        default: update { try history?.delete(item.id) }
+        }
     }
 
     @objc private func togglePause() {
@@ -956,11 +1464,160 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         UserDefaults.standard.set(ignoredApps.sorted(), forKey: "ignoredApps")
     }
 
+    @objc private func showKeepChoices(_ sender: NSView) {
+        guard let shots else { return }
+        let menu = NSMenu()
+        // A number typed under Other is listed too, so the current choice always has its tick.
+        for count in Set(ScreenshotShelf.choices + [shots.limit]).sorted() {
+            let item = menu.addItem(withTitle: count.formatted(), action: #selector(keepPicked(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = count
+            item.state = count == shots.limit ? .on : .off
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Other…", action: #selector(chooseScreenshotLimit), keyEquivalent: "").target = self
+        menu.popUp(positioning: menu.item(withTag: shots.limit), at: NSPoint(x: 0, y: sender.bounds.midY), in: sender)
+    }
+
+    @objc private func keepPicked(_ sender: NSMenuItem) { keepScreenshots(sender.tag) }
+
+    private func keepScreenshots(_ count: Int) {
+        guard let shots, count != shots.limit else { return }
+        let surplus = shots.surplus(keeping: count)
+        guard surplus > 0 else {
+            update { try shots.keep(count) }
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "Keep only \(count.formatted()) screenshots?"
+        alert.informativeText = "ClipShelf will remove its \(surplus == 1 ? "oldest copy" : "\(surplus.formatted()) oldest copies"). Your original files stay where they are."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Remove")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            if response == .alertSecondButtonReturn {
+                self?.update { try shots.keep(count) }
+            } else {
+                self?.reload()
+            }
+        }
+    }
+
+    @objc private func chooseScreenshotLimit() {
+        guard let shots else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Screenshots to keep"
+        alert.informativeText = "ClipShelf keeps this many of your newest screenshots. A smaller number removes its oldest copies now. Your original files stay where they are."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        field.stringValue = String(shots.limit)
+        field.alignment = .right
+        field.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let digits = field.stringValue.filter(\.isNumber)
+        guard let count = Int(digits), ScreenshotShelf.limits.contains(count) else {
+            showUpdateMessage("Enter a number from 1 to 100,000", detail: "The number of screenshots was left at \(shots.limit).")
+            return
+        }
+        update { try shots.keep(count) }
+    }
+
+    // Opens the vault for a menu command. This is where Touch ID asks.
+    private func withOpenVault(reason: String, _ body: @escaping (Vault, Vault.Opened) -> Void) {
+        guard let vault else { return }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let result = Result { try vault.open(reason: reason) }
+            DispatchQueue.main.async {
+                switch result {
+                case .success(let opened): body(vault, opened)
+                case .failure(let error): self?.showUpdateMessage("The vault stayed locked", detail: error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    // The password is shown as it is typed: a typo here would lock the backup for good.
+    private func askBackupPassword(_ title: String, detail: String) -> String? {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.placeholderString = "Backup password"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "Continue")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue
+    }
+
+    @objc private func backUpVault() {
+        withOpenVault(reason: "back up your ClipShelf vault") { [weak self] _, opened in
+            guard let self else { return }
+            guard !opened.entries.isEmpty else {
+                self.showUpdateMessage("Nothing to back up yet", detail: "Add something to the vault first.")
+                return
+            }
+            guard let password = self.askBackupPassword("Choose a backup password", detail: "You need this password to restore the backup, on this Mac or another one. ClipShelf can't recover it for you. Use at least \(Vault.shortestBackupPassword) characters.") else { return }
+            guard password.count >= Vault.shortestBackupPassword else {
+                self.showUpdateMessage("No backup made", detail: "The password needs at least \(Vault.shortestBackupPassword) characters.")
+                return
+            }
+            let panel = NSSavePanel()
+            panel.nameFieldStringValue = "ClipShelf Vault.clipvault"
+            panel.message = "Keep this file somewhere other than this Mac."
+            guard panel.runModal() == .OK, let file = panel.url else { return }
+            do {
+                try Vault.backup(opened.entries, password: password).write(to: file, options: .atomic)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+                let count = opened.entries.count
+                self.showUpdateMessage("Backup saved", detail: "\(count) \(count == 1 ? "item" : "items") in \(file.lastPathComponent).")
+            } catch {
+                self.showUpdateMessage("Couldn’t save the backup", detail: error.localizedDescription)
+            }
+        }
+    }
+
+    @objc private func restoreVault() {
+        NSApp.activate(ignoringOtherApps: true)
+        let panel = NSOpenPanel()
+        panel.message = "Choose a ClipShelf vault backup."
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let file = panel.url,
+              let password = askBackupPassword("Enter the backup password", detail: "The one you chose when you made \(file.lastPathComponent).") else { return }
+        let incoming: [SavedEntry]
+        do {
+            let values = try file.resourceValues(forKeys: [.fileSizeKey])
+            guard (values.fileSize ?? .max) <= 16 * 1024 * 1024 else { throw Vault.Failure.damaged }
+            incoming = try Vault.restore(Data(contentsOf: file), password: password)
+        } catch {
+            showUpdateMessage("Couldn’t open the backup", detail: error.localizedDescription)
+            return
+        }
+        withOpenVault(reason: "add a backup to your ClipShelf vault") { [weak self] vault, opened in
+            guard let self else { return }
+            do {
+                vault.accept(opened)
+                try vault.merge(incoming)
+                if !(self.window.isVisible && self.filter == .vault) { vault.lock() }
+                if self.window.isVisible { self.reload() }
+                self.showUpdateMessage("Vault restored", detail: "\(incoming.count) \(incoming.count == 1 ? "item" : "items") added or updated.")
+            } catch {
+                vault.lock()
+                self.showUpdateMessage("Couldn’t restore the backup", detail: error.localizedDescription)
+            }
+        }
+    }
+
     @objc private func clearHistory() {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Clear clipboard history?"
-        alert.informativeText = "This removes every saved item, including pins."
+        alert.informativeText = "This removes every clip and screenshot, including pins. Your profile links and vault are kept."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Clear History")
         guard alert.runModal() == .alertSecondButtonReturn else { return }

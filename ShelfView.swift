@@ -1,12 +1,15 @@
 import AppKit
 import ImageIO
 
-enum ClipKind: String {
+enum ClipKind: String, Codable {
     case text = "Text"
     case image = "Image"
     case link = "Link"
     case video = "Video"
     case screenshot = "Screenshot"
+    case download = "Download"
+    case social = "Profile link"
+    case secret = "Password"
 
     var symbol: String {
         switch self {
@@ -15,21 +18,27 @@ enum ClipKind: String {
         case .link: return "link"
         case .video: return "film"
         case .screenshot: return "camera.viewfinder"
+        case .download: return "arrow.down.circle"
+        case .social: return "at"
+        case .secret: return "key"
         }
     }
 }
 
 enum ClipFilter: Int, CaseIterable {
-    case all, pinned, text, images, links, screenshots
+    case all, pinned, text, images, links, screenshots, downloads, socials, vault
 
     var title: String {
         switch self {
-        case .all: return "All clips"
+        case .all: return "All"
         case .pinned: return "Pinned"
         case .text: return "Text"
         case .images: return "Images"
         case .links: return "Links"
         case .screenshots: return "Screenshots"
+        case .downloads: return "Downloads"
+        case .socials: return "Socials"
+        case .vault: return "Vault"
         }
     }
 
@@ -41,6 +50,9 @@ enum ClipFilter: Int, CaseIterable {
         case .images: return ClipKind.image.symbol
         case .links: return ClipKind.link.symbol
         case .screenshots: return ClipKind.screenshot.symbol
+        case .downloads: return ClipKind.download.symbol
+        case .socials: return ClipKind.social.symbol
+        case .vault: return ClipKind.secret.symbol
         }
     }
 
@@ -52,6 +64,9 @@ enum ClipFilter: Int, CaseIterable {
         case .images: return clip.kind == .image || clip.kind == .video
         case .links: return clip.kind == .link
         case .screenshots: return clip.kind == .screenshot
+        case .downloads: return clip.kind == .download
+        case .socials: return clip.kind == .social
+        case .vault: return clip.kind == .secret
         }
     }
 }
@@ -209,14 +224,15 @@ final class ShelfButton: NSButton {
         }
     }
 
-    init(_ title: String, symbol: String? = nil, style: Style, tint: NSColor? = nil, description: String? = nil) {
+    init(_ title: String, symbol: String? = nil, style: Style, tint: NSColor? = nil, description: String? = nil,
+         symbolTrails: Bool = false) {
         self.style = style
         self.tint = tint
         let icon = symbol.map { glyph($0, size: 12.5) }
         let caption = label(title, size: 12.5, weight: style == .primary ? .semibold : .medium)
         self.icon = icon
         self.caption = caption
-        content = contentStack([icon, caption].compactMap { $0 }, spacing: 6)
+        content = contentStack((symbolTrails ? [caption, icon] : [icon, caption]).compactMap { $0 }, spacing: 6)
         super.init(frame: .zero)
         self.title = ""
         isBordered = false
@@ -386,7 +402,12 @@ final class ShelfClipRow: NSTableCellView {
     init(_ clip: Clip, time: String) {
         super.init(frame: .zero)
         let badge: NSView
-        if let thumbnail = ClipThumbnail.image(for: clip) {
+        if clip.kind == .download, let path = clip.filePath {
+            // The Finder icon is instant. Reading every download for a thumbnail would not be.
+            let icon = NSImageView(image: NSWorkspace.shared.icon(forFile: path))
+            icon.imageScaling = .scaleProportionallyUpOrDown
+            badge = icon
+        } else if let thumbnail = ClipThumbnail.image(for: clip) {
             badge = ThumbnailView(thumbnail)
         } else {
             badge = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 8)
@@ -471,6 +492,16 @@ final class ShelfView: NSView {
     let pin = ShelfButton("Pin", symbol: "pin", style: .secondary)
     let delete = ShelfButton("", symbol: "trash", style: .secondary, tint: ShelfColor.danger, description: "Delete clip")
     let filters = ClipFilter.allCases.map { ShelfButton($0.title, style: .tab) }
+    let keep = ShelfButton("20", symbol: "chevron.up.chevron.down", style: .secondary,
+                           description: "Screenshots to keep", symbolTrails: true)
+    let add = ShelfButton("Add", symbol: "plus", style: .secondary)
+    let unlock = ShelfButton("Unlock", symbol: "lock.open", style: .secondary)
+    let edit = ShelfButton("Edit", symbol: "pencil", style: .secondary)
+    let finder = ShelfButton("Show in Finder", symbol: "folder", style: .secondary)
+    private let reveal = ShelfButton("Show", symbol: "eye", style: .secondary)
+    private var statusTrailing: NSLayoutConstraint?
+    private var shown: Clip?
+    private var revealed = false
     private let image = PreviewImageView()
     private let playMark = glyph("play.circle.fill", size: 40, color: .white)
     private let previewText = NSTextView()
@@ -521,14 +552,14 @@ final class ShelfView: NSView {
         clearSearch.isHidden = true
         [searchIcon, search, clearSearch].forEach { place($0, in: searchBox) }
 
-        let tabs = contentStack(filters, spacing: 22)
+        let tabs = contentStack(filters, spacing: 16)
         for (index, button) in filters.enumerated() { button.tag = index }
         let left = NSView()
         let divider = ShelfSurface(ShelfColor.line)
         let right = NSView()
         let footerRule = ShelfSurface(ShelfColor.line)
         let footer = NSView()
-        [header, headerRule, searchBox, tabs, status, navigationRule, left, divider, right, footerRule, footer]
+        [header, headerRule, searchBox, tabs, keep, add, unlock, status, navigationRule, left, divider, right, footerRule, footer]
             .forEach { place($0, in: background) }
         [brand, local].forEach { place($0, in: header) }
 
@@ -592,7 +623,15 @@ final class ShelfView: NSView {
             tabs.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 20),
             tabs.heightAnchor.constraint(equalToConstant: 32),
             status.leadingAnchor.constraint(greaterThanOrEqualTo: tabs.trailingAnchor, constant: 12),
-            status.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor, constant: -4),
+            keep.trailingAnchor.constraint(equalTo: searchBox.trailingAnchor),
+            keep.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
+            keep.heightAnchor.constraint(equalToConstant: 26),
+            add.trailingAnchor.constraint(equalTo: keep.trailingAnchor),
+            add.centerYAnchor.constraint(equalTo: keep.centerYAnchor),
+            add.heightAnchor.constraint(equalTo: keep.heightAnchor),
+            unlock.trailingAnchor.constraint(equalTo: keep.trailingAnchor),
+            unlock.centerYAnchor.constraint(equalTo: keep.centerYAnchor),
+            unlock.heightAnchor.constraint(equalTo: keep.heightAnchor),
             status.centerYAnchor.constraint(equalTo: tabs.centerYAnchor),
             navigationRule.topAnchor.constraint(equalTo: tabs.bottomAnchor),
             navigationRule.leadingAnchor.constraint(equalTo: leadingAnchor),
@@ -634,9 +673,20 @@ final class ShelfView: NSView {
         ])
     }
 
+    // The tab row ends with one control for the open tab, and the count sits beside it.
+    private func placeStatus(before control: NSView?) {
+        [keep, add, unlock].forEach { $0.isHidden = $0 !== control }
+        statusTrailing?.isActive = false
+        statusTrailing = control.map { status.trailingAnchor.constraint(equalTo: $0.leadingAnchor, constant: -8) }
+            ?? status.trailingAnchor.constraint(equalTo: keep.trailingAnchor, constant: -4)
+        statusTrailing?.isActive = true
+    }
+
     private func buildPreview(in pane: NSView) {
         let content = PreviewWell()
-        let buttons = contentStack([pin, delete], spacing: 8)
+        let buttons = contentStack([pin, edit, reveal, finder, delete], spacing: 8)
+        reveal.target = self
+        reveal.action = #selector(toggleReveal)
 
         content.clipsToBounds = true
         image.imageScaling = .scaleProportionallyDown
@@ -715,38 +765,97 @@ final class ShelfView: NSView {
         contentStack([keyCap(key), label(name, size: 11.5, color: ShelfColor.muted)], spacing: 6)
     }
 
-    func showResults(count: Int, filter: ClipFilter, searching: Bool, message: String?, hotkey: Bool) {
+    func showResults(count: Int, filter: ClipFilter, searching: Bool, message: String?, hotkey: Bool,
+                     keeping: Int? = nil, locked: Bool = false, blocked: Bool = false) {
         filters.enumerated().forEach { index, button in button.isCurrent = index == filter.rawValue }
-        let noun = filter == .screenshots ? "screenshot" : "clip"
-        status.stringValue = message ?? "\(count) \(noun)\(count == 1 ? "" : "s")"
-        noHistory.stringValue = searching ? "No matching \(noun)s"
-            : filter == .screenshots ? "Your last 20 screenshots will appear here"
-            : filter == .all ? "Copied text and images will appear here" : "No matching clips"
+        let noun: String
+        let empty: String
+        var control: NSView?
+        switch filter {
+        case .screenshots:
+            (noun, control) = ("screenshot", searching ? nil : keep)
+            empty = blocked ? "Allow ClipShelf to read your screenshot folder in System Settings"
+                : "Screenshots you take will appear here"
+        case .downloads:
+            (noun, empty) = ("download", blocked ? "Allow ClipShelf to read your Downloads folder in System Settings"
+                : "Files you download will appear here")
+        case .socials:
+            (noun, empty, control) = ("link", "Add your profile links to copy them in one click", add)
+        case .vault:
+            (noun, empty) = ("item", locked ? "The vault is locked" : "Passwords you add stay on this Mac")
+            control = locked ? unlock : add
+        case .all:
+            (noun, empty) = ("clip", "Copied text and images will appear here")
+        default:
+            (noun, empty) = ("clip", "No matching clips")
+        }
+        if message != nil { control = nil }
+        if let keeping {
+            keep.setCaption(keeping.formatted())
+            keep.setAccessibilityLabel("Screenshots to keep, \(keeping.formatted())")
+        }
+        placeStatus(before: control)
+        status.stringValue = message ?? (control === keep ? "Keeping \(count) of"
+            : control === unlock ? "" : "\(count) \(noun)\(count == 1 ? "" : "s")")
+        noHistory.stringValue = searching && !locked && !blocked ? "No matching \(noun)s" : empty
         noHistory.isHidden = count > 0
         shortcut.stringValue = hotkey ? "Open ClipShelf" : "Shortcut unavailable"
     }
 
+    @objc private func toggleReveal() {
+        revealed.toggle()
+        showPreview(shown)
+    }
+
+    private func words(for clip: Clip) -> String {
+        guard clip.kind == .secret else { return clip.text ?? "" }
+        var parts = clip.account.map { ["Username\n\($0)"] } ?? []
+        parts.append("Password\n" + (revealed ? clip.text ?? "" : String(repeating: "•", count: 10)))
+        if let note = clip.note { parts.append("Notes\n\(note)") }
+        return parts.joined(separator: "\n\n")
+    }
+
     func showPreview(_ clip: Clip?) {
         previewTitle.stringValue = clip?.title ?? "No clip selected"
+        if clip?.id != shown?.id { revealed = false }
+        shown = clip
+        let own = clip?.saved != nil
+        let download = clip?.kind == .download
+        pin.isHidden = own
+        edit.isHidden = !own || download
+        finder.isHidden = !download
+        delete.isHidden = download
+        reveal.isHidden = clip?.kind != .secret
+        reveal.setCaption(revealed ? "Hide" : "Show")
         previewDetail.stringValue = clip.map {
+            if $0.kind == .secret { return "Copy takes the password and clears it after 90 seconds" }
+            if $0.kind == .social { return $0.note ?? $0.subtitle }
+            if $0.kind == .download {
+                return "\($0.source ?? "") · Downloaded \($0.date.formatted(.relative(presentation: .named)))"
+            }
             let gone = $0.filePath.map { !FileManager.default.fileExists(atPath: $0) } ?? false
             return "\($0.subtitle) · " + (gone ? "File moved or deleted"
                                                 : "\($0.kind == .screenshot ? "Taken" : "Copied") \($0.date.formatted(.relative(presentation: .named)))")
         } ?? " "
         playMark.isHidden = clip?.kind != .video
         pin.setCaption(clip?.pinned == true ? "Unpin" : "Pin")
-        [pin, delete, copy].forEach { $0.isEnabled = clip != nil }
+        [pin, edit, reveal, finder, delete, copy].forEach { $0.isEnabled = clip != nil }
         noPreview.isHidden = clip != nil
 
-        guard previewID != clip?.id else {
+        guard previewID != clip?.id || own else {
             if clip == nil { image.isHidden = true; previewScroll.isHidden = true }
             return
         }
         previewID = clip?.id
         image.image = clip?.picture.flatMap { NSImage(data: $0) }
+            ?? (download ? clip?.filePath.map {
+                let icon = NSWorkspace.shared.icon(forFile: $0)
+                icon.size = NSSize(width: 128, height: 128)
+                return icon
+            } : nil)
         image.isHidden = image.image == nil
         previewScroll.isHidden = image.image != nil || clip == nil
-        previewText.string = clip?.text ?? ""
+        previewText.string = clip.map(words) ?? ""
         previewText.textColor = ShelfColor.ink
         previewText.font = .systemFont(ofSize: 13)
         previewText.scrollToBeginningOfDocument(nil)
