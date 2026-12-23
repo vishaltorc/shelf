@@ -10,6 +10,7 @@ enum ClipKind: String, Codable {
     case download = "Download"
     case social = "Profile link"
     case secret = "Password"
+    case apiKey = "API key"
 
     var symbol: String {
         switch self {
@@ -21,6 +22,7 @@ enum ClipKind: String, Codable {
         case .download: return "arrow.down.circle"
         case .social: return "at"
         case .secret: return "key"
+        case .apiKey: return "key.horizontal"
         }
     }
 }
@@ -782,7 +784,7 @@ final class ShelfView: NSView {
         case .socials:
             (noun, empty, control) = ("link", "Add your profile links to copy them in one click", add)
         case .vault:
-            (noun, empty) = ("item", locked ? "The vault is locked" : "Passwords you add stay on this Mac")
+            (noun, empty) = ("item", locked ? "The vault is locked" : "Passwords and API keys stay on this Mac")
             control = locked ? unlock : add
         case .all:
             (noun, empty) = ("clip", "Copied text and images will appear here")
@@ -808,9 +810,11 @@ final class ShelfView: NSView {
     }
 
     private func words(for clip: Clip) -> String {
-        guard clip.kind == .secret else { return clip.text ?? "" }
-        var parts = clip.account.map { ["Username\n\($0)"] } ?? []
-        parts.append("Password\n" + (revealed ? clip.text ?? "" : String(repeating: "•", count: 10)))
+        if clip.isKeyNote { return "This key is in the vault, not in your clipboard history.\n\nPress Return to open the vault." }
+        guard clip.isSecret else { return clip.text ?? "" }
+        let key = clip.kind == .apiKey
+        var parts = clip.account.map { ["\(key ? "Project or client" : "Username")\n\($0)"] } ?? []
+        parts.append("\(key ? "API key" : "Password")\n" + (revealed ? clip.text ?? "" : String(repeating: "•", count: 10)))
         if let note = clip.note { parts.append("Notes\n\(note)") }
         return parts.joined(separator: "\n\n")
     }
@@ -822,13 +826,17 @@ final class ShelfView: NSView {
         let own = clip?.saved != nil
         let download = clip?.kind == .download
         pin.isHidden = own
-        edit.isHidden = !own || download
+        edit.isHidden = !own || download || clip?.isKeyNote == true
         finder.isHidden = !download
         delete.isHidden = download
-        reveal.isHidden = clip?.kind != .secret
+        reveal.isHidden = clip?.isSecret != true
         reveal.setCaption(revealed ? "Hide" : "Show")
         previewDetail.stringValue = clip.map {
-            if $0.kind == .secret { return "Copy takes the password and clears it after 90 seconds" }
+            if $0.isKeyNote { return $0.subtitle }
+            if $0.kind == .apiKey && $0.account == nil && $0.note == nil { return "Use Edit to note the project this key is for" }
+            if $0.isSecret {
+                return "Copy takes the \($0.kind == .apiKey ? "key" : "password") and clears it after 90 seconds"
+            }
             if $0.kind == .social { return $0.note ?? $0.subtitle }
             if $0.kind == .download {
                 return "\($0.source ?? "") · Downloaded \($0.date.formatted(.relative(presentation: .named)))"

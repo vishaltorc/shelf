@@ -190,6 +190,11 @@ struct Clip: Codable, Identifiable {
         return details[kCGImagePropertyPixelWidth] as? Int == 1024 && details[kCGImagePropertyPixelHeight] as? Int == 1024
     }
 
+    // A password or key shown from the open vault.
+    var isSecret: Bool { (kind == .secret || kind == .apiKey) && text != nil }
+    // The line the history keeps when a key is copied. The key itself went to the vault.
+    var isKeyNote: Bool { kind == .apiKey && text == nil }
+
     var title: String {
         if let label { return label }
         guard let text else { return imageName ?? "Image" }
@@ -212,7 +217,8 @@ struct Clip: Codable, Identifiable {
 
     var subtitle: String {
         if kind == .social { return text.flatMap { URL(string: $0)?.host } ?? kind.rawValue }
-        if kind == .secret { return account ?? kind.rawValue }
+        if isKeyNote { return ["Saved to the vault", source].compactMap { $0 }.joined(separator: " · ") }
+        if isSecret { return account ?? kind.rawValue }
         return [kind.rawValue, source].compactMap { $0 }.joined(separator: " · ")
     }
 }
@@ -256,6 +262,15 @@ final class History {
             updated.insert(Clip(id: UUID(), text: text, image: image, date: Date(), pinned: false,
                                 source: source, imageName: imageName, filePath: filePath), at: 0)
         }
+        try save(trimmed(updated))
+    }
+
+    // Records that a key was copied, without the key.
+    func note(key name: String, source: String? = nil) throws {
+        var updated = entries
+        if let first = updated.first, first.isKeyNote, first.label == name { updated.removeFirst() }
+        updated.insert(Clip(id: UUID(), text: nil, image: nil, date: Date(), pinned: false, source: source,
+                            label: name, saved: .apiKey), at: 0)
         try save(trimmed(updated))
     }
 
@@ -449,6 +464,55 @@ final class ScreenshotShelf {
     }
 }
 
+// Recognises an API key by the shape its provider gives it, so a copied key can go to the vault
+// instead of the plain history file.
+enum APIKey {
+    private static let prefixes: [(String, String)] = [
+        ("sk-ant-", "Anthropic"), ("sk-proj-", "OpenAI"), ("sk-or-", "OpenRouter"),
+        ("sk_live_", "Stripe"), ("sk_test_", "Stripe"), ("rk_live_", "Stripe"), ("rk_test_", "Stripe"), ("whsec_", "Stripe"),
+        ("ghp_", "GitHub"), ("gho_", "GitHub"), ("ghu_", "GitHub"), ("ghs_", "GitHub"), ("ghr_", "GitHub"),
+        ("github_pat_", "GitHub"), ("glpat-", "GitLab"),
+        ("xoxb-", "Slack"), ("xoxp-", "Slack"), ("xoxa-", "Slack"), ("xapp-", "Slack"),
+        ("cfut_", "Cloudflare"), ("cfat_", "Cloudflare"), ("cfk_", "Cloudflare"),
+        ("AIza", "Google"), ("AKIA", "AWS"), ("ASIA", "AWS"), ("hf_", "Hugging Face"), ("SG.", "SendGrid"),
+        ("npm_", "npm"), ("pypi-", "PyPI"), ("dckr_pat_", "Docker"), ("dop_v1_", "DigitalOcean"),
+        ("gsk_", "Groq"), ("r8_", "Replicate"), ("xai-", "xAI"), ("pplx-", "Perplexity"), ("fc-", "Firecrawl"),
+        ("tvly-", "Tavily"), ("pcsk_", "Pinecone"), ("sbp_", "Supabase"), ("phx_", "PostHog"),
+        ("shpat_", "Shopify"), ("re_", "Resend"), ("ntn_", "Notion"), ("lin_api_", "Linear"), ("figd_", "Figma"),
+        ("sk-", "OpenAI")
+    ]
+
+    // The name to save a copied key under, or nil when the text is not a key.
+    static func name(of copied: String) -> String? {
+        let text = copied.trimmingCharacters(in: .whitespacesAndNewlines)
+        let plain = text.unicodeScalars.allSatisfy { $0.isASCII && (CharacterSet.alphanumerics.contains($0) || "_-.".unicodeScalars.contains($0)) }
+        guard plain, (20...512).contains(text.count) else { return nil }
+        if text.hasPrefix("eyJ"), text.split(separator: ".").count == 3 { return "Access token" }
+        // An AWS key ID is four set letters and sixteen capitals or digits, and nothing else is.
+        if text.count == 20, text.hasPrefix("AKIA") || text.hasPrefix("ASIA"),
+           text.allSatisfy({ $0.isUppercase || $0.isNumber }), text.contains(where: \.isNumber) { return "AWS API key" }
+        if let (prefix, maker) = prefixes.first(where: { text.hasPrefix($0.0) }) {
+            let rest = text.dropFirst(prefix.count)
+            return rest.count >= 16 && rest.contains(where: \.isNumber) && jumbled(rest, by: 0.2) ? "\(maker) API key" : nil
+        }
+        guard !text.contains(".") else { return nil }
+        // Cloudflare's global key is the one common key that is 37 hex characters.
+        if text.count == 37, text.allSatisfy({ $0.isHexDigit && !$0.isUppercase }), jumbled(text[...], by: 0.25) {
+            return "Cloudflare API key"
+        }
+        // Anything else has to mix capitals, small letters and digits, which leaves out file hashes and IDs.
+        let mixed = text.contains(where: \.isUppercase) && text.contains(where: \.isLowercase) && text.contains(where: \.isNumber)
+        return mixed && (32...200).contains(text.count) && jumbled(text[...], by: 0.3) ? "API key" : nil
+    }
+
+    // Random text keeps switching between capitals, small letters and digits. Names made of words don't.
+    private static func jumbled(_ text: Substring, by share: Double) -> Bool {
+        let kinds = text.filter { $0.isLetter || $0.isNumber }.map { $0.isNumber ? 0 : $0.isUppercase ? 1 : 2 }
+        let switches = zip(kinds, kinds.dropFirst()).filter { $0 != $1 }.count
+        return Double(switches) >= share * Double(kinds.count)
+    }
+}
+
 // One thing the user saved by hand: a profile link, or a password in the vault.
 struct SavedEntry: Codable, Equatable {
     var id = UUID()
@@ -457,6 +521,7 @@ struct SavedEntry: Codable, Equatable {
     var value: String
     var note = ""
     var date = Date()
+    var apiKey: Bool? = nil
 
     func clip(_ kind: ClipKind) -> Clip {
         Clip(id: id, text: value, image: nil, date: date, pinned: false, label: name,
@@ -570,6 +635,8 @@ final class Vault {
     struct Opened {
         let entries: [SavedEntry]
         fileprivate let key: Data?
+        // How many waiting keys were read into entries.
+        fileprivate var taken = 0
     }
 
     private struct Sealed: Codable {
@@ -586,6 +653,8 @@ final class Vault {
 
     private var lockFile: URL { folder.appendingPathComponent("vault.key") }
     private var sealedFile: URL { folder.appendingPathComponent("vault.sealed") }
+    // Keys copied while the vault was locked, each sealed on its own, waiting for the next unlock.
+    private var waitingFile: URL { folder.appendingPathComponent("vault.waiting") }
     var isLocked: Bool { entries == nil }
     var isEmpty: Bool { !FileManager.default.fileExists(atPath: sealedFile.path) }
 
@@ -595,7 +664,7 @@ final class Vault {
     }
 
     func matching(_ query: String) -> [Clip] {
-        (entries ?? []).filter { $0.matches(query) }.map { $0.clip(.secret) }
+        (entries ?? []).filter { $0.matches(query) }.map { $0.clip($0.apiKey == true ? .apiKey : .secret) }
     }
 
     func entry(_ id: UUID) -> SavedEntry? {
@@ -605,10 +674,12 @@ final class Vault {
     // Decrypts the vault. This is the call that shows Touch ID, so run it off the main thread
     // and hand the result to accept(_:).
     func open(reason: String) throws -> Opened {
-        if isEmpty { return Opened(entries: [], key: nil) }
+        let waiting = readSaved([Sealed].self, from: waitingFile) ?? []
+        if isEmpty && waiting.isEmpty { return Opened(entries: [], key: nil) }
         guard SecureEnclave.isAvailable else { throw Failure.noSecureEnclave }
+        let sealed = try? JSONDecoder().decode(Sealed.self, from: Data(contentsOf: sealedFile))
         guard let lock = try? JSONDecoder().decode(Lock.self, from: Data(contentsOf: lockFile)),
-              let sealed = try? JSONDecoder().decode(Sealed.self, from: Data(contentsOf: sealedFile)) else {
+              isEmpty || sealed != nil else {
             throw Failure.damaged
         }
         let context = LAContext()
@@ -627,14 +698,61 @@ final class Vault {
         }
         let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: lock.key,
                                                                  authenticationContext: context)
-        let secret = try key.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(x963Representation: sealed.sender))
-        let plain = try AES.GCM.open(AES.GCM.SealedBox(combined: sealed.box), using: Self.cipherKey(secret))
-        return Opened(entries: try JSONDecoder().decode([SavedEntry].self, from: plain), key: lock.key)
+        func plain(_ sealed: Sealed) throws -> Data {
+            let secret = try key.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(x963Representation: sealed.sender))
+            return try AES.GCM.open(AES.GCM.SealedBox(combined: sealed.box), using: Self.cipherKey(secret))
+        }
+        var entries = try sealed.map { try JSONDecoder().decode([SavedEntry].self, from: plain($0)) } ?? []
+        // A waiting key that this vault's key can't open was not sealed for it, and is dropped.
+        for arrived in waiting.compactMap({ try? JSONDecoder().decode(SavedEntry.self, from: plain($0)) })
+        where !entries.contains(where: { $0.value == arrived.value }) {
+            entries.append(arrived)
+        }
+        return Opened(entries: entries, key: lock.key, taken: waiting.count)
     }
 
     func accept(_ opened: Opened) {
         entries = opened.entries
         key = opened.key
+        // The waiting keys leave their file only once the vault holding them is saved.
+        guard opened.taken > 0, (try? save(opened.entries)) != nil else { return }
+        let left = Array((readSaved([Sealed].self, from: waitingFile) ?? []).dropFirst(opened.taken))
+        if left.isEmpty {
+            try? FileManager.default.removeItem(at: waitingFile)
+        } else {
+            try? JSONEncoder().encode(left).write(to: waitingFile, options: .atomic)
+        }
+    }
+
+    // Takes a key the moment it is copied. An open vault saves it. A locked one seals it to the
+    // vault's key, which needs no Touch ID, and it joins the vault at the next unlock.
+    func stash(_ entry: SavedEntry) throws {
+        if let entries {
+            if !entries.contains(where: { $0.value == entry.value }) { try save(entries + [entry]) }
+            return
+        }
+        guard SecureEnclave.isAvailable else { throw Failure.noSecureEnclave }
+        var waiting = readSaved([Sealed].self, from: waitingFile) ?? []
+        let key: Data
+        if isEmpty && waiting.isEmpty {
+            key = try newKey()
+        } else if let lock = try? JSONDecoder().decode(Lock.self, from: Data(contentsOf: lockFile)) {
+            key = lock.key
+        } else {
+            throw Failure.damaged
+        }
+        waiting.append(try Self.seal(JSONEncoder().encode(entry), to: key))
+        try JSONEncoder().encode(waiting).write(to: waitingFile, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: waitingFile.path)
+    }
+
+    private static func seal(_ plain: Data, to key: Data) throws -> Sealed {
+        let receiver = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: key).publicKey
+        // A fresh sender key each time, so no two saved files share an encryption key.
+        let sender = P256.KeyAgreement.PrivateKey()
+        let secret = try sender.sharedSecretFromKeyAgreement(with: receiver)
+        guard let box = try AES.GCM.seal(plain, using: cipherKey(secret)).combined else { throw Failure.damaged }
+        return Sealed(sender: sender.publicKey.x963Representation, box: box)
     }
 
     func lock() {
@@ -660,14 +778,7 @@ final class Vault {
     private func save(_ updated: [SavedEntry]) throws {
         // An empty vault always gets a new key, never one that was already lying on disk.
         let key = try self.key ?? newKey()
-        let receiver = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: key).publicKey
-        // A fresh sender key each save, so no two saved files share an encryption key.
-        let sender = P256.KeyAgreement.PrivateKey()
-        let secret = try sender.sharedSecretFromKeyAgreement(with: receiver)
-        guard let box = try AES.GCM.seal(JSONEncoder().encode(updated), using: Self.cipherKey(secret)).combined else {
-            throw Failure.damaged
-        }
-        let sealed = Sealed(sender: sender.publicKey.x963Representation, box: box)
+        let sealed = try Self.seal(JSONEncoder().encode(updated), to: key)
         // The key file is written back too, in case it was swapped or removed while the vault was open.
         try JSONEncoder().encode(Lock(key: key)).write(to: lockFile, options: .atomic)
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: lockFile.path)
@@ -927,7 +1038,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     }
 
     private func buildMenu() {
-        statusItem.button?.title = paused ? "Clips ⏸" : "Clips"
+        statusItem.button?.title = paused ? "Shelf ⏸" : "Shelf"
         let menu = NSMenu()
         menu.autoenablesItems = false
         func add(_ title: String, _ action: Selector) {
@@ -1099,6 +1210,15 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         let text = rawText.flatMap { !$0.isEmpty && $0.utf8.count <= 256_000 ? $0 : nil }
         guard pasteboard.changeCount == observed, text != nil || image != nil else { return }
         let source = ProcessInfo.processInfo.systemUptime - lastActivation > 0.45 ? lastExternalApp?.localizedName : nil
+        // A copied API key goes to the vault. The history only records that one was copied.
+        if let text, let name = APIKey.name(of: text) {
+            let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            update {
+                try vault?.stash(SavedEntry(name: name, value: key, apiKey: true))
+                try history?.note(key: name, source: source)
+            }
+            return
+        }
         update {
             try history?.capture(text: text, image: image?.data, source: source, imageName: image?.name,
                                  filePath: image?.path)
@@ -1195,7 +1315,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
 
     @objc private func editSelected() {
         guard let item = selected else { return }
-        if item.kind == .secret, let entry = vault?.entry(item.id) {
+        if item.isSecret, let entry = vault?.entry(item.id) {
             askEntry(entry, secret: true)
         } else if item.kind == .social, let entry = socials?.entries.first(where: { $0.id == item.id }) {
             askEntry(entry, secret: false)
@@ -1210,10 +1330,13 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             field.widthAnchor.constraint(equalToConstant: 300).isActive = true
             return field
         }
-        let name = field(secret ? "Name, such as Gmail" : "Name, such as Instagram", existing?.name)
-        let account = field("Username or email", existing?.account)
-        let value = field(secret ? "Password" : "Link to your profile", existing?.value, hidden: secret)
-        let note = field("Notes", existing?.note)
+        let key = existing?.apiKey == true
+        let name = field(key ? "Name, such as Cloudflare" : secret ? "Name, such as Gmail" : "Name, such as Instagram", existing?.name)
+        let account = field(key ? "Project or client" : existing == nil ? "Username, email or project" : "Username or email",
+                            existing?.account)
+        let value = field(key ? "API key" : !secret ? "Link to your profile" : existing == nil ? "Password or API key" : "Password",
+                          existing?.value, hidden: secret)
+        let note = field(key ? "What this key is for" : "Notes", existing?.note)
         let fields = secret ? [name, account, value, note] : [name, value]
         let form = NSStackView(views: fields)
         form.orientation = .vertical
@@ -1240,6 +1363,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             entry.note = note.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             let link = value.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             entry.value = secret ? value.stringValue : link.isEmpty || link.contains("://") ? link : "https://" + link
+            if secret, APIKey.name(of: entry.value) != nil { entry.apiKey = true }
             guard !entry.name.isEmpty, !entry.value.isEmpty else {
                 self.shelf.status.stringValue = "Not saved: it needs a name and a \(secret ? "password" : "link")"
                 return
@@ -1357,7 +1481,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             case 60..<1440: time = "\(minutes / 60)h"
             default: time = clip.date.formatted(.dateTime.month(.abbreviated).day())
             }
-            return ShelfClipRow(clip, time: clip.kind == .social || clip.kind == .secret ? "" : time)
+            return ShelfClipRow(clip, time: clip.kind == .social || clip.isSecret ? "" : time)
         }
     }
 
@@ -1383,12 +1507,17 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             }
             return
         }
+        if item.isKeyNote {
+            search.stringValue = ""
+            shelf.filters[ClipFilter.vault.rawValue].performClick(nil)
+            return
+        }
         let target = previousApp
         if paste && (target == nil || target?.isTerminated == true) {
             shelf.status.stringValue = "No destination app"
             return
         }
-        if item.kind == .secret, let text = item.text {
+        if item.isSecret, let text = item.text {
             // A password stays on this Mac (no Universal Clipboard) and goes on in one piece with the
             // mark that tells other clipboard managers to leave it alone.
             pasteboard.prepareForNewContents(with: .currentHostOnly)
@@ -1411,7 +1540,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             }
         }
         changeCount = pasteboard.changeCount
-        copiedSecret = item.kind == .secret ? changeCount : nil
+        copiedSecret = item.isSecret ? changeCount : nil
         if let copiedSecret {
             DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in
                 if self?.copiedSecret == copiedSecret { self?.clearCopiedSecret() }
@@ -1453,10 +1582,10 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         switch item.kind {
         case .screenshot: update { try shots?.delete(item.id) }
         case .social: update { try socials?.delete(item.id) }
-        case .secret:
+        case .secret, .apiKey where item.isSecret:
             let alert = NSAlert()
             alert.messageText = "Delete \(item.title) from the vault?"
-            alert.informativeText = "The password can't be brought back."
+            alert.informativeText = "It can't be brought back."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Delete")
             alert.beginSheetModal(for: window) { [weak self] response in
