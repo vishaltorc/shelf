@@ -270,7 +270,10 @@ final class History {
         try save(entries.filter { $0.id != id })
     }
 
-    func clear() throws { try save([]) }
+    func clear() throws {
+        try save([])
+        try? FileManager.default.removeItem(at: file.appendingPathExtension("damaged"))
+    }
 
     private func trimmed(_ items: [Clip]) -> [Clip] {
         var count = 0
@@ -404,6 +407,11 @@ final class ScreenshotShelf {
 
     func clear() throws {
         try save(Index(newest: index.newest))
+        // Also anything the index no longer knows about, such as copies left by a damaged index.
+        for stray in (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        where stray.lastPathComponent != "index.json" {
+            try? FileManager.default.removeItem(at: stray)
+        }
     }
 
     // How many saved copies a smaller number would remove.
@@ -605,6 +613,18 @@ final class Vault {
         }
         let context = LAContext()
         context.localizedReason = reason
+        // Ask for Touch ID or the Mac password here too, whatever the key on disk claims to need,
+        // so a swapped-in key can't make the vault open without asking.
+        if !presence.isEmpty {
+            let asked = DispatchSemaphore(value: 0)
+            var refusal: Error?
+            context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { passed, error in
+                if !passed { refusal = error ?? Failure.locked }
+                asked.signal()
+            }
+            asked.wait()
+            if let refusal { throw refusal }
+        }
         let key = try SecureEnclave.P256.KeyAgreement.PrivateKey(dataRepresentation: lock.key,
                                                                  authenticationContext: context)
         let secret = try key.sharedSecretFromKeyAgreement(with: P256.KeyAgreement.PublicKey(x963Representation: sealed.sender))
@@ -881,6 +901,9 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             guard let self, !self.authenticating else { return }
             self.vault?.lock()
             guard self.filter == .vault else { return }
+            // Whatever was copied while the vault was open is counted as seen, so the next
+            // clipboard check can't file it in the history.
+            self.changeCount = self.pasteboard.changeCount
             // Reloading drops the passwords the list and preview were still holding.
             self.filter = .all
             self.reload()
@@ -1130,7 +1153,10 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
 
     @objc private func changeFilter(_ sender: NSButton) {
         guard let selectedFilter = ClipFilter(rawValue: sender.tag) else { return }
-        if filter == .vault && selectedFilter != .vault { vault?.lock() }
+        if filter == .vault && selectedFilter != .vault {
+            vault?.lock()
+            changeCount = pasteboard.changeCount
+        }
         filter = selectedFilter
         reload()
         window.makeFirstResponder(search)
@@ -1202,6 +1228,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             ? "Kept encrypted on this Mac only. It opens with Touch ID or your Mac password."
             : "Save a link once, then copy it from the Socials tab."
         alert.accessoryView = form
+        if secret { alert.window.sharingType = .none }
         alert.window.initialFirstResponder = name
         alert.addButton(withTitle: "Save")
         alert.addButton(withTitle: "Cancel")
@@ -1361,11 +1388,17 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             shelf.status.stringValue = "No destination app"
             return
         }
-        pasteboard.clearContents()
-        if let text = item.text { pasteboard.setString(text, forType: .string) }
-        // Other clipboard managers leave a copy marked this way alone.
-        if item.kind == .secret {
-            pasteboard.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        if item.kind == .secret, let text = item.text {
+            // A password stays on this Mac (no Universal Clipboard) and goes on in one piece with the
+            // mark that tells other clipboard managers to leave it alone.
+            pasteboard.prepareForNewContents(with: .currentHostOnly)
+            let entry = NSPasteboardItem()
+            entry.setString("", forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+            entry.setString(text, forType: .string)
+            pasteboard.writeObjects([entry])
+        } else {
+            pasteboard.clearContents()
+            if let text = item.text { pasteboard.setString(text, forType: .string) }
         }
         // A video goes back as the file itself, or as its still if the file has gone.
         if item.kind == .video || item.kind == .download, let path = item.filePath,
@@ -1548,6 +1581,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
         field.placeholderString = "Backup password"
         alert.accessoryView = field
+        alert.window.sharingType = .none
         alert.window.initialFirstResponder = field
         alert.addButton(withTitle: "Continue")
         alert.addButton(withTitle: "Cancel")
