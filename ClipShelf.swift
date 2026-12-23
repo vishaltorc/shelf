@@ -265,13 +265,24 @@ final class History {
         try save(trimmed(updated))
     }
 
-    // Records that a key was copied, without the key.
-    func note(key name: String, source: String? = nil) throws {
-        var updated = entries
+    // Records that a key was copied, without the key, and drops any plain copy of it saved earlier.
+    func note(key name: String, value: String, source: String? = nil) throws {
+        var updated = entries.filter { $0.text?.trimmingCharacters(in: .whitespacesAndNewlines) != value }
         if let first = updated.first, first.isKeyNote, first.label == name { updated.removeFirst() }
         updated.insert(Clip(id: UUID(), text: nil, image: nil, date: Date(), pinned: false, source: source,
                             label: name, saved: .apiKey), at: 0)
         try save(trimmed(updated))
+    }
+
+    // Keys copied before Shelf could recognise them are still here as plain text. Each one leaves
+    // only after the vault has taken it.
+    func moveKeys(to stash: (_ name: String, _ key: String) throws -> Void) throws {
+        for item in entries where item.saved == nil {
+            guard let text = item.text, let name = APIKey.name(of: text) else { continue }
+            let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            try stash(name, key)
+            try note(key: name, value: key, source: item.source)
+        }
     }
 
     func togglePin(_ id: UUID) throws {
@@ -708,7 +719,9 @@ final class Vault {
         where !entries.contains(where: { $0.value == arrived.value }) {
             entries.append(arrived)
         }
-        return Opened(entries: entries, key: lock.key, taken: waiting.count)
+        // With no vault file yet, the key on disk has only ever sealed waiting keys. It could have been
+        // planted, so the vault's first save gets a new key instead.
+        return Opened(entries: entries, key: isEmpty ? nil : lock.key, taken: waiting.count)
     }
 
     func accept(_ opened: Opened) {
@@ -940,6 +953,9 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             shots = try ScreenshotShelf(folder: support.appendingPathComponent("ClipShelf/Screenshots"))
             socials = try SocialLinks(file: support.appendingPathComponent("ClipShelf/socials.json"))
             vault = Vault(folder: support.appendingPathComponent("ClipShelf"))
+            if let vault {
+                try? history?.moveKeys { name, key in try vault.stash(SavedEntry(name: name, value: key, apiKey: true)) }
+            }
         } catch {
             NSApp.presentError(error)
             NSApp.terminate(nil)
@@ -1215,7 +1231,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             let key = text.trimmingCharacters(in: .whitespacesAndNewlines)
             update {
                 try vault?.stash(SavedEntry(name: name, value: key, apiKey: true))
-                try history?.note(key: name, source: source)
+                try history?.note(key: name, value: key, source: source)
             }
             return
         }
