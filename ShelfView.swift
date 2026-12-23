@@ -528,7 +528,7 @@ final class ShelfView: NSView {
         let header = NSView()
         let mark = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 8)
         stretch(glyph("list.clipboard", size: 11, color: ShelfColor.accent), in: mark, inset: 5)
-        let brand = contentStack([mark, label("ClipShelf", size: 14, weight: .semibold)], spacing: 8)
+        let brand = contentStack([mark, label("Shelf", size: 14, weight: .semibold)], spacing: 8)
         let local = contentStack([glyph("lock.fill", size: 10), label("On this Mac", size: 11.5, color: ShelfColor.muted)], spacing: 6)
         let headerRule = ShelfSurface(ShelfColor.line)
         let searchBox = ShelfSurface(ShelfColor.raised, stroke: ShelfColor.line, radius: 18)
@@ -774,10 +774,10 @@ final class ShelfView: NSView {
         switch filter {
         case .screenshots:
             (noun, control) = ("screenshot", searching ? nil : keep)
-            empty = blocked ? "Allow ClipShelf to read your screenshot folder in System Settings"
+            empty = blocked ? "Allow Shelf to read your screenshot folder in System Settings"
                 : "Screenshots you take will appear here"
         case .downloads:
-            (noun, empty) = ("download", blocked ? "Allow ClipShelf to read your Downloads folder in System Settings"
+            (noun, empty) = ("download", blocked ? "Allow Shelf to read your Downloads folder in System Settings"
                 : "Files you download will appear here")
         case .socials:
             (noun, empty, control) = ("link", "Add your profile links to copy them in one click", add)
@@ -799,7 +799,7 @@ final class ShelfView: NSView {
             : control === unlock ? "" : "\(count) \(noun)\(count == 1 ? "" : "s")")
         noHistory.stringValue = searching && !locked && !blocked ? "No matching \(noun)s" : empty
         noHistory.isHidden = count > 0
-        shortcut.stringValue = hotkey ? "Open ClipShelf" : "Shortcut unavailable"
+        shortcut.stringValue = hotkey ? "Open Shelf" : "Shortcut unavailable"
     }
 
     @objc private func toggleReveal() {

@@ -38,7 +38,7 @@ struct ReleaseChannel {
         guard release.tag_name.hasPrefix("v"),
               let latest = Self.components(String(release.tag_name.dropFirst())),
               let installed = Self.components(installedVersion),
-              release.assets.contains(where: { $0.name == "ClipShelf.zip" && $0.state == "uploaded" }) else {
+              release.assets.contains(where: { $0.name == "Shelf.zip" && $0.state == "uploaded" }) else {
             throw URLError(.cannotParseResponse)
         }
         return installed.lexicographicallyPrecedes(latest) ? release.tag_name : nil
@@ -293,7 +293,7 @@ final class History {
     }
 }
 
-// The screenshots macOS saves to disk. ClipShelf keeps its own copy of the newest ones,
+// The screenshots macOS saves to disk. Shelf keeps its own copy of the newest ones,
 // so they outlive the originals, and shows them on their own tab.
 final class ScreenshotShelf {
     private struct Shot: Codable {
@@ -317,7 +317,7 @@ final class ScreenshotShelf {
     private var index = Index()
     private var watcher: DispatchSourceFileSystemObject?
     private var watched: URL?
-    // True when macOS won't let ClipShelf read the screenshot folder.
+    // True when macOS won't let Shelf read the screenshot folder.
     private(set) var blocked = false
 
     // Where macOS is set to save screenshots. The Desktop unless the user chose somewhere else.
@@ -474,7 +474,7 @@ final class RecentDownloads {
     private let folder: URL
     private let limit = 30
     private let unfinished: Set<String> = ["download", "crdownload", "part", "partial", "tmp"]
-    // True when macOS won't let ClipShelf read the folder.
+    // True when macOS won't let Shelf read the folder.
     private(set) var blocked = false
 
     init(folder: URL = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]) {
@@ -870,7 +870,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     }
 
     private func buildWindow() {
-        window.title = "ClipShelf"
+        window.title = "Shelf"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.delegate = self
@@ -944,14 +944,14 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         add("Restore Vault…", #selector(restoreVault))
         add("Clear All History…", #selector(clearHistory))
         menu.addItem(.separator())
-        let updateTitle = releaseChannel == nil ? "Update ClipShelf…" : "Check for Updates…"
+        let updateTitle = releaseChannel == nil ? "Update Shelf…" : "Check for Updates…"
         let updateItem = menu.addItem(
             withTitle: isUpdating ? "Checking or building update…" : updateTitle,
             action: #selector(updateClipShelf), keyEquivalent: ""
         )
         updateItem.target = self
         updateItem.isEnabled = !isUpdating
-        let quit = menu.addItem(withTitle: "Quit ClipShelf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = menu.addItem(withTitle: "Quit Shelf", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         quit.target = NSApp
         quit.isEnabled = !isUpdating
         statusItem.menu = menu
@@ -968,7 +968,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Projects/ClipShelf")
         let script = source.appendingPathComponent("build.sh")
         guard FileManager.default.isReadableFile(atPath: script.path) else {
-            showUpdateMessage("ClipShelf source is unavailable", detail: "The build script is missing at \(script.path).")
+            showUpdateMessage("Shelf source is unavailable", detail: "The build script is missing at \(script.path).")
             return
         }
         let destination = Bundle.main.bundleURL.path
@@ -1014,12 +1014,12 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             }
             do {
                 guard let tag = try await channel.check(), let page = channel.releasePage(tag: tag) else {
-                    showUpdateMessage("You’re up to date", detail: "ClipShelf \(channel.installedVersion) is installed.")
+                    showUpdateMessage("You’re up to date", detail: "Shelf \(channel.installedVersion) is installed.")
                     return
                 }
                 NSApp.activate(ignoringOtherApps: true)
                 let alert = NSAlert()
-                alert.messageText = "ClipShelf \(tag.dropFirst()) is available"
+                alert.messageText = "Shelf \(tag.dropFirst()) is available"
                 alert.informativeText = "Open GitHub to download the new version."
                 alert.addButton(withTitle: "Open Release")
                 alert.addButton(withTitle: "Later")
@@ -1049,7 +1049,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             try launcher.run()
             NSApp.terminate(nil)
         } catch {
-            showUpdateMessage("Update installed", detail: "Quit ClipShelf and reopen it to use the new build.")
+            showUpdateMessage("Update installed", detail: "Quit Shelf and reopen it to use the new build.")
         }
     }
 
@@ -1167,7 +1167,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         guard let vault, vault.isLocked, !authenticating else { return }
         authenticating = true
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let result = Result { try vault.open(reason: "open your ClipShelf vault") }
+            let result = Result { try vault.open(reason: "open your Shelf vault") }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.authenticating = false
@@ -1375,7 +1375,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         if paste && !AXIsProcessTrusted() {
             let alert = NSAlert()
             alert.messageText = "Allow direct paste"
-            alert.informativeText = "In System Settings → Privacy & Security → Accessibility, enable ClipShelf for direct paste. You can also copy the item and paste it yourself."
+            alert.informativeText = "In System Settings → Privacy & Security → Accessibility, enable Shelf for direct paste. You can also copy the item and paste it yourself."
             alert.addButton(withTitle: "Copy Item")
             alert.addButton(withTitle: "Cancel")
             alert.beginSheetModal(for: window) { [weak self] response in
@@ -1523,7 +1523,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         }
         let alert = NSAlert()
         alert.messageText = "Keep only \(count.formatted()) screenshots?"
-        alert.informativeText = "ClipShelf will remove its \(surplus == 1 ? "oldest copy" : "\(surplus.formatted()) oldest copies"). Your original files stay where they are."
+        alert.informativeText = "Shelf will remove its \(surplus == 1 ? "oldest copy" : "\(surplus.formatted()) oldest copies"). Your original files stay where they are."
         alert.addButton(withTitle: "Cancel")
         alert.addButton(withTitle: "Remove")
         alert.beginSheetModal(for: window) { [weak self] response in
@@ -1540,7 +1540,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Screenshots to keep"
-        alert.informativeText = "ClipShelf keeps this many of your newest screenshots. A smaller number removes its oldest copies now. Your original files stay where they are."
+        alert.informativeText = "Shelf keeps this many of your newest screenshots. A smaller number removes its oldest copies now. Your original files stay where they are."
         let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
         field.stringValue = String(shots.limit)
         field.alignment = .right
@@ -1590,19 +1590,19 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     }
 
     @objc private func backUpVault() {
-        withOpenVault(reason: "back up your ClipShelf vault") { [weak self] _, opened in
+        withOpenVault(reason: "back up your Shelf vault") { [weak self] _, opened in
             guard let self else { return }
             guard !opened.entries.isEmpty else {
                 self.showUpdateMessage("Nothing to back up yet", detail: "Add something to the vault first.")
                 return
             }
-            guard let password = self.askBackupPassword("Choose a backup password", detail: "You need this password to restore the backup, on this Mac or another one. ClipShelf can't recover it for you. Use at least \(Vault.shortestBackupPassword) characters.") else { return }
+            guard let password = self.askBackupPassword("Choose a backup password", detail: "You need this password to restore the backup, on this Mac or another one. Shelf can't recover it for you. Use at least \(Vault.shortestBackupPassword) characters.") else { return }
             guard password.count >= Vault.shortestBackupPassword else {
                 self.showUpdateMessage("No backup made", detail: "The password needs at least \(Vault.shortestBackupPassword) characters.")
                 return
             }
             let panel = NSSavePanel()
-            panel.nameFieldStringValue = "ClipShelf Vault.clipvault"
+            panel.nameFieldStringValue = "Shelf Vault.clipvault"
             panel.message = "Keep this file somewhere other than this Mac."
             guard panel.runModal() == .OK, let file = panel.url else { return }
             do {
@@ -1619,7 +1619,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
     @objc private func restoreVault() {
         NSApp.activate(ignoringOtherApps: true)
         let panel = NSOpenPanel()
-        panel.message = "Choose a ClipShelf vault backup."
+        panel.message = "Choose a Shelf vault backup."
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let file = panel.url,
               let password = askBackupPassword("Enter the backup password", detail: "The one you chose when you made \(file.lastPathComponent).") else { return }
@@ -1632,7 +1632,7 @@ final class ClipShelf: NSObject, NSApplicationDelegate, NSWindowDelegate, NSTabl
             showUpdateMessage("Couldn’t open the backup", detail: error.localizedDescription)
             return
         }
-        withOpenVault(reason: "add a backup to your ClipShelf vault") { [weak self] vault, opened in
+        withOpenVault(reason: "add a backup to your Shelf vault") { [weak self] vault, opened in
             guard let self else { return }
             do {
                 vault.accept(opened)

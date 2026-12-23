@@ -6,9 +6,9 @@ cd "${0:A:h}"
 gh auth status --hostname github.com
 owner="$(gh api user --jq .login)"
 account_id="$(gh api user --jq .id)"
-name="${1:-clipshelf}"
+name="${1:-shelf}"
 if [[ ! "$name" =~ '^[A-Za-z0-9][A-Za-z0-9._-]*$' ]]; then
-    print -u2 'Use a GitHub repository name, such as clipshelf.'
+    print -u2 'Use a GitHub repository name, such as shelf.'
     exit 1
 fi
 repo="$owner/$name"
@@ -26,7 +26,7 @@ tag="v$version"
 if ! git rev-parse --verify --quiet HEAD >/dev/null; then
     git add -- .gitignore .github docs ClipShelf.swift ShelfView.swift Info.plist build.sh publish.sh README.md
     git -c user.name="$owner" -c user.email="$account_id+$owner@users.noreply.github.com" \
-        commit -m "Prepare ClipShelf for GitHub distribution"
+        commit -m "Prepare Shelf for GitHub distribution"
 fi
 if [[ -n "$(git status --porcelain)" ]]; then
     print -u2 'Commit your changes to main before publishing.'

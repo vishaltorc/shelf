@@ -1,11 +1,11 @@
 #!/bin/zsh
 set -eu
 cd "${0:A:h}"
-destination="${1:-$HOME/Applications/ClipShelf.app}"
+destination="${1:-$HOME/Applications/Shelf.app}"
 destination="${destination:A}"
 mkdir -p "${destination:h}"
 build_dir="$(mktemp -d "${destination:h}/.clipshelf.XXXXXXXX")"
-bundle="$build_dir/ClipShelf.app"
+bundle="$build_dir/Shelf.app"
 backup="$build_dir/previous.app"
 cleanup() {
     if [[ -e "$backup" && ! -e "$destination" ]]; then
@@ -25,7 +25,7 @@ if [[ -n "${CLIPSHELF_RELEASE_REPOSITORY:-}" ]]; then
 else
     plutil -insert ClipShelfSourceDirectory -string "$PWD" "$bundle/Contents/Info.plist"
 fi
-binary="$bundle/Contents/MacOS/ClipShelf"
+binary="$bundle/Contents/MacOS/Shelf"
 if [[ "${CLIPSHELF_UNIVERSAL:-0}" == 1 ]]; then
     for arch in arm64 x86_64; do
         /usr/bin/swiftc -O -target "$arch-apple-macos14.0" ClipShelf.swift ShelfView.swift -o "$build_dir/ClipShelf-$arch"

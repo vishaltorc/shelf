@@ -50,9 +50,9 @@ jobs:
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
             security list-keychains -d user -s "$keychain"
           fi
-          bundle="$release_dir/ClipShelf.app"
+          bundle="$release_dir/Shelf.app"
           ./build.sh "$bundle"
-          architectures="$(lipo -archs "$bundle/Contents/MacOS/ClipShelf")"
+          architectures="$(lipo -archs "$bundle/Contents/MacOS/Shelf")"
           if [[ " $architectures " != *" arm64 "* || " $architectures " != *" x86_64 "* ]]; then
             printf 'Expected arm64 and x86_64, found: %s\n' "$architectures" >&2
             exit 1
@@ -64,7 +64,7 @@ jobs:
             xcrun stapler validate "$bundle"
           fi
           mkdir -p dist
-          ditto -c -k --keepParent "$bundle" dist/ClipShelf.zip
+          ditto -c -k --keepParent "$bundle" dist/Shelf.zip
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -74,7 +74,7 @@ jobs:
           if [[ -z "$CLIPSHELF_SIGNING_IDENTITY" ]]; then
             notes+=' This build is ad hoc signed and has no Apple notarization. If Gatekeeper blocks the download, you can build from the source for this release.'
           fi
-          gh release create "$GITHUB_REF_NAME" dist/ClipShelf.zip --verify-tag --generate-notes --notes "$notes"
+          gh release create "$GITHUB_REF_NAME" dist/Shelf.zip --verify-tag --generate-notes --notes "$notes"
   website:
     needs: release
     permissions:
